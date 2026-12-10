@@ -10,6 +10,7 @@ const helmet=require("helmet")
 require("./Global_Functions/checkExpiry");
 require("./Global_Functions/checkSkipRentalExpiry");
 require("./Global_Functions/taskReminders");
+const { runLeaveWorkStatus } = require("./Global_Functions/leaveWorkStatus");
 // Custom modules
 const connectDB = require("./db");
 const { runStartupSeeds } = require("./services/startupSeeds.service");
@@ -94,9 +95,12 @@ app.use(cspmiddleware)
 // Static file serving
 app.use("/uploads", express.static(path.join("uploads")));
 
-// Connect to database, then insert any missing reference data.
+// Connect to database, then insert any missing reference data and bring
+// leave statuses up to date (On-Leave / back On-Site) for days the server was down.
 // A connection failure still rejects exactly as before; seeds never throw.
-connectDB().then(runStartupSeeds);
+connectDB()
+  .then(runStartupSeeds)
+  .then(() => runLeaveWorkStatus().catch((e) => console.error("[leave-status] startup sync failed:", e.message)));
 
 // Route usage
 app.use("/api/supplier", supplierRoutes);

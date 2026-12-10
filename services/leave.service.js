@@ -1,5 +1,6 @@
 const leaveRepository = require('../repositories/leave.repository');
 const User = require('../models/users_');
+const { syncUserWorkStatus } = require('./leaveWorkStatus.service');
 const {
   LeaveStatus,
   LeaveType,
@@ -380,8 +381,8 @@ exports.approveRequest = async (currentUser, requestId, comment) => {
     'hrConfirmation.confirmedBalance': confirmedBalance,
   });
 
-  // Reflect on-leave status on the user record immediately
-  await User.findByIdAndUpdate(userId, { WorkStatus: 'On-Leave' });
+  // On-Leave now if the leave has already started; otherwise the daily sweep sets it on the start date
+  await syncUserWorkStatus(userId);
 
   return { data: final };
 };
@@ -436,7 +437,10 @@ exports.cancelRequest = async (currentUser, requestId) => {
   if (!updated) throw new Error('CANNOT_CANCEL');
 
   // Days from an approved request go back to the employee's balance.
-  if (request.status === LeaveStatus.APPROVED) await refundTaken(request);
+  if (request.status === LeaveStatus.APPROVED) {
+    await refundTaken(request);
+    await syncUserWorkStatus(request.user._id, { released: request });
+  }
 
   return { data: updated };
 };
@@ -459,7 +463,10 @@ exports.deleteRequest = async (currentUser, requestId) => {
 
   const deleted = await leaveRepository.deleteRequest(requestId);
   // Deleting an approved request removes it as if it never happened, so refund its days.
-  if (deleted && deleted.status === LeaveStatus.APPROVED) await refundTaken(request);
+  if (deleted && deleted.status === LeaveStatus.APPROVED) {
+    await refundTaken(request);
+    await syncUserWorkStatus(request.user._id, { released: request });
+  }
   return { success: true };
 };
 
