@@ -13,6 +13,7 @@ const {
   isMember,
 } = require("../../services/departmentAccess");
 const membership = require("../../services/departmentMembership");
+const { COMPLETED_TASK_STATUSES, TERMINAL_TASK_STATUSES } = require("../../constants/task.constants");
 
 const router = express.Router();
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
@@ -72,10 +73,10 @@ router.get("/stats", auth, async (req, res) => {
   try {
     const filter = await visibleDepartmentFilter(req.user);
     const completedOnly = {
-      $filter: { input: "$tasks", as: "t", cond: { $eq: ["$$t.status", "Completed"] } },
+      $filter: { input: "$tasks", as: "t", cond: { $in: ["$$t.status", COMPLETED_TASK_STATUSES] } },
     };
     const openOnly = {
-      $filter: { input: "$tasks", as: "t", cond: { $ne: ["$$t.status", "Completed"] } },
+      $filter: { input: "$tasks", as: "t", cond: { $not: [{ $in: ["$$t.status", TERMINAL_TASK_STATUSES] }] } },
     };
 
     const stats = await Department.aggregate([
@@ -96,7 +97,7 @@ router.get("/stats", auth, async (req, res) => {
                 as: "t",
                 cond: {
                   $and: [
-                    { $ne: ["$$t.status", "Completed"] },
+                    { $not: [{ $in: ["$$t.status", TERMINAL_TASK_STATUSES] }] },
                     { $ne: [{ $ifNull: ["$$t.dueDate", null] }, null] },
                     { $lt: ["$$t.dueDate", "$$NOW"] },
                   ],
@@ -279,7 +280,7 @@ router.delete("/:id", auth, requireDepartmentAdmin, loadManagedDepartment, async
   try {
     const openTasks = await Task.countDocuments({
       department: req.department._id,
-      status: { $ne: "Completed" },
+      status: { $nin: TERMINAL_TASK_STATUSES },
     });
     if (openTasks > 0) {
       return res.status(409).json({

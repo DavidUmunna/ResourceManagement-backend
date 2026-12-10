@@ -1,10 +1,33 @@
 const { Schema, model } = require('mongoose');
-const { LeaveType, LeaveStatus } = require('../constants/leave.constants');
+const {
+  LEAVE_TYPES,
+  LEGACY_LEAVE_TYPES,
+  LeaveStatus,
+  APPROVAL_STAGES,
+  ApprovalDecision,
+} = require('../constants/leave.constants');
+
+// One signature on the paper form (LF 01): who decided, at which step, and when.
+const ApprovalSchema = new Schema(
+  {
+    stage: { type: String, enum: APPROVAL_STAGES, required: true },
+    decision: { type: String, enum: Object.values(ApprovalDecision), required: true },
+    by: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    byName: { type: String, default: '' },
+    // An admin signing a step that belongs to someone else (e.g. no head of department set)
+    onBehalf: { type: Boolean, default: false },
+    comment: { type: String, default: '' },
+    at: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
 
 const LeaveRequestSchema = new Schema(
   {
     user: { type: Schema.Types.ObjectId, ref: 'user', required: true },
-    leaveType: { type: String, enum: Object.values(LeaveType), required: true },
+    // Legacy types stay valid so old records can still be updated (approved, cancelled);
+    // LeaveValidator stops new requests from using them.
+    leaveType: { type: String, enum: [...LEAVE_TYPES, ...LEGACY_LEAVE_TYPES], required: true },
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
     daysRequested: { type: Number, required: true, min: 1 },
@@ -17,8 +40,38 @@ const LeaveRequestSchema = new Schema(
     approvedBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
     approvedAt: { type: Date, default: null },
     adminComment: { type: String, default: '' },
+
+    // ── Paper form LF 01 ───────────────────────────────────────────────────
+    supervisor: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    reliever: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    leaveAddress: { type: String, trim: true, default: '' },
+    // "I wish to apply for leave in accordance to Halden Condition of Employment"
+    declaredAt: { type: Date, default: null },
+    // Planned leave given less than 2 weeks' notice (flag for approvers; not a block)
+    shortNotice: { type: Boolean, default: false },
+    // Figures shown on the form at the moment it was submitted
+    snapshot: {
+      entitlement: { type: Number, default: null },
+      carriedOver: { type: Number, default: null },
+      taken: { type: Number, default: null },
+      pending: { type: Number, default: null },
+    },
+
+    // Step waiting for a decision while Pending; null once decided.
+    // Requests from before the approval chain have no stage and are treated as waiting for HR.
+    stage: { type: String, enum: [...APPROVAL_STAGES, null], default: null },
+    approvals: { type: [ApprovalSchema], default: [] },
+
+    // Filled in by HR on final approval ("For Human Resources Department only")
+    hrConfirmation: {
+      confirmedBalance: { type: Number, default: null }, // days left after this leave
+      resumptionDate: { type: Date, default: null },
+    },
   },
   { timestamps: true }
 );
+
+LeaveRequestSchema.index({ status: 1, stage: 1 });
+LeaveRequestSchema.index({ supervisor: 1, status: 1 });
 
 module.exports = model('LeaveRequest', LeaveRequestSchema);

@@ -239,6 +239,40 @@ describe('departments', () => {
     expect(s.taskCompletion).toBe(33);
     expect(s.avgCompletionDays).toBe(2);
   });
+
+  it('treats Accepted and Cancelled as terminal in department statistics', async () => {
+    const created = new Date(Date.now() - 4 * 86400000);
+    const completedAt = new Date(created.getTime() + 2 * 86400000);
+    await Task.collection.insertMany([
+      { title: 'accepted', status: 'Accepted', department: dept._id, assignedTo: staff._id, dueDate: created, createdAt: created, updatedAt: completedAt, completedAt },
+      { title: 'cancelled', status: 'Cancelled', department: dept._id, assignedTo: staff._id, dueDate: created, createdAt: created, updatedAt: completedAt },
+    ]);
+    const res = await request(app()).get('/api/department/stats').set('Cookie', login(head));
+    expect(res.status).toBe(200);
+    const s = res.body.data[0];
+    expect(s.totalTasks).toBe(2);
+    expect(s.activeTasks).toBe(0);
+    expect(s.completedTasks).toBe(1);
+    expect(s.overdueTasks).toBe(0);
+    expect(s.taskCompletion).toBe(50);
+    expect(s.avgCompletionDays).toBe(2);
+  });
+
+  it('allows department deletion when only terminal v2 tasks remain', async () => {
+    const terminalDept = await Department.create({
+      name: 'IT', headOfDepartment: { user: admin._id, name: admin.name },
+      users: [{ _id: admin._id, name: admin.name }, { _id: staff._id, name: staff.name }],
+    });
+    const now = new Date();
+    await Task.collection.insertMany([
+      { title: 'accepted', status: 'Accepted', department: terminalDept._id, assignedTo: staff._id, dueDate: now, createdAt: now, updatedAt: now },
+      { title: 'cancelled', status: 'Cancelled', department: terminalDept._id, assignedTo: staff._id, dueDate: now, createdAt: now, updatedAt: now },
+    ]);
+    const res = await request(app()).delete(`/api/department/${terminalDept._id}`).set('Cookie', login(admin));
+    expect(res.status).toBe(200);
+    expect(await Department.findById(terminalDept._id)).toBeNull();
+  });
+
 });
 
 describe('access', () => {

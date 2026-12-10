@@ -280,6 +280,8 @@ const GetStaffResponses=async(req,res)=>{
 
     }
 }
+
+// Function to validate pending approvals for a given request
 const ValidatePendingApprovals = async (requestId) => {
   try {
       const SecondLevel = ["human_resources", "internal_auditor"];

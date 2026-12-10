@@ -1,7 +1,8 @@
 const BaseValidator = require('./BaseValidator');
-const { LeaveType } = require('../../constants/leave.constants');
+const { LEAVE_TYPES } = require('../../constants/leave.constants');
 
-const VALID_LEAVE_TYPES = Object.values(LeaveType);
+// Retired types (e.g. 'Emergency', now 'Casual') are deliberately not accepted for new requests.
+const VALID_LEAVE_TYPES = LEAVE_TYPES;
 
 class LeaveValidator extends BaseValidator {
   validateRequest(data) {
@@ -24,6 +25,29 @@ class LeaveValidator extends BaseValidator {
       if (reasonMinErr) errors.push(reasonMinErr);
       const reasonMaxErr = this.validateMaxLength(data.reason, 500, 'Reason');
       if (reasonMaxErr) errors.push(reasonMaxErr);
+    }
+
+    // Form LF 01: supervisor (first approver), optional reliever, address while away, declaration
+    const isId = (v) => typeof v === 'string' && /^[a-f\d]{24}$/i.test(v);
+    if (!data.supervisor) errors.push('Supervisor is required');
+    else if (!isId(data.supervisor)) errors.push('Supervisor is not valid');
+    else if (data.applicantId && data.supervisor === String(data.applicantId)) {
+      errors.push('You cannot be your own supervisor');
+    }
+    if (data.reliever) {
+      if (!isId(data.reliever)) errors.push('Reliever is not valid');
+      else if (data.applicantId && data.reliever === String(data.applicantId)) {
+        errors.push('You cannot be your own reliever');
+      }
+    }
+    const addressErr = this.validateRequired(data.leaveAddress, 'Address while on leave');
+    if (addressErr) errors.push(addressErr);
+    else {
+      const addressMaxErr = this.validateMaxLength(data.leaveAddress, 300, 'Address while on leave');
+      if (addressMaxErr) errors.push(addressMaxErr);
+    }
+    if (data.declaration !== true) {
+      errors.push('You must confirm the declaration to apply');
     }
 
     if (data.startDate && data.endDate) {
@@ -52,6 +76,17 @@ class LeaveValidator extends BaseValidator {
       errors.push(`Invalid leave type. Must be one of: ${VALID_LEAVE_TYPES.join(', ')}`);
     }
 
+    // { leaveType, reset: true } drops an admin override instead of setting a number
+    if (data.reset === true) return { isValid: errors.length === 0, errors };
+
+    // { leaveType, carriedOver } records days brought forward from last year
+    if (data.carriedOver !== undefined) {
+      if (!Number.isInteger(data.carriedOver) || data.carriedOver < 0) {
+        errors.push('Carried-over days must be a whole number, 0 or more');
+      }
+      return { isValid: errors.length === 0, errors };
+    }
+
     if (data.entitlement === undefined || data.entitlement === null) {
       errors.push('Entitlement is required');
     } else if (typeof data.entitlement !== 'number' || !Number.isFinite(data.entitlement)) {
@@ -61,6 +96,28 @@ class LeaveValidator extends BaseValidator {
     }
 
     return { isValid: errors.length === 0, errors };
+  }
+
+  validateEmployeeDetails(data) {
+    const errors = [];
+    const fields = {};
+    if (data.employeeId !== undefined) {
+      if (typeof data.employeeId !== 'string' || data.employeeId.length > 50) {
+        errors.push('Employee ID must be text of at most 50 characters');
+      } else fields.employeeId = data.employeeId.trim();
+    }
+    if (data.position !== undefined) {
+      if (typeof data.position !== 'string' || data.position.length > 100) {
+        errors.push('Position must be text of at most 100 characters');
+      } else fields.position = data.position.trim();
+    }
+    if (data.joiningDate !== undefined) {
+      if (data.joiningDate === null || data.joiningDate === '') fields.joiningDate = null;
+      else if (isNaN(new Date(data.joiningDate).getTime())) errors.push('Date of joining is not a valid date');
+      else fields.joiningDate = new Date(data.joiningDate);
+    }
+    if (!errors.length && !Object.keys(fields).length) errors.push('Nothing to update');
+    return { isValid: errors.length === 0, errors, fields };
   }
 }
 

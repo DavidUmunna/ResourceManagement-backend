@@ -48,6 +48,10 @@ const VALID_REQUEST_BODY = {
   startDate: TOMORROW,
   endDate: IN_3_DAYS,
   reason: 'Annual family vacation time off',
+  // Form LF 01
+  supervisor: '64b0c0ffee0000000000000a',
+  leaveAddress: '12 Example Street, Port Harcourt',
+  declaration: true,
 };
 
 function buildApp() {
@@ -116,6 +120,52 @@ describe('Leave Routes', () => {
       );
     });
 
+    it.each([
+      ['no supervisor', { supervisor: undefined }, 'Supervisor is required'],
+      ['a malformed supervisor id', { supervisor: 'bob' }, 'Supervisor is not valid'],
+      ['a malformed reliever id', { reliever: 'bob' }, 'Reliever is not valid'],
+      ['no leave address', { leaveAddress: '  ' }, 'Address while on leave is required'],
+      ['the declaration unticked', { declaration: false }, 'confirm the declaration'],
+      ['the declaration as a string', { declaration: 'true' }, 'confirm the declaration'],
+    ])('returns 400 for %s (form LF 01)', async (_label, change, message) => {
+      withSession(STAFF_SESSION);
+
+      const res = await request(buildApp())
+        .post('/api/v2/leave/requests')
+        .set('Cookie', ['sessionId=s1'])
+        .send({ ...VALID_REQUEST_BODY, ...change });
+
+      expect(res.status).toBe(400);
+      expect(res.body.errors).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
+      expect(leaveService.createRequest).not.toHaveBeenCalled();
+    });
+
+    it('returns 400 when the applicant names themselves as supervisor', async () => {
+      const me = '64b0c0ffee00000000000001';
+      withSession(JSON.stringify({ userId: me, role: 'staff' }));
+
+      const res = await request(buildApp())
+        .post('/api/v2/leave/requests')
+        .set('Cookie', ['sessionId=s1'])
+        .send({ ...VALID_REQUEST_BODY, supervisor: me });
+
+      expect(res.status).toBe(400);
+      expect(res.body.errors).toEqual(expect.arrayContaining(['You cannot be your own supervisor']));
+    });
+
+    it('returns 403 when someone tries to approve their own request', async () => {
+      withSession(STAFF_SESSION);
+      leaveService.approveRequest.mockRejectedValue(new Error('OWN_REQUEST'));
+
+      const res = await request(buildApp())
+        .put('/api/v2/leave/requests/r1/approve')
+        .set('Cookie', ['sessionId=s1'])
+        .send({});
+
+      expect(res.status).toBe(403);
+      expect(res.body.message).toMatch(/own leave request/);
+    });
+
     it('returns 400 when end date is before start date', async () => {
       withSession(STAFF_SESSION);
 
@@ -157,7 +207,7 @@ describe('Leave Routes', () => {
       expect(res.body.message).toMatch(/insufficient/i);
     });
 
-    it('returns 400 when requested days exceed the org policy limit', async () => {
+    it('returns 400 when requested days exceed the employee\'s entitlement', async () => {
       withSession(STAFF_SESSION);
       leaveService.createRequest.mockRejectedValue(new Error('EXCEEDS_POLICY'));
 
@@ -167,7 +217,7 @@ describe('Leave Routes', () => {
         .send(VALID_REQUEST_BODY);
 
       expect(res.status).toBe(400);
-      expect(res.body.message).toMatch(/organisation policy/i);
+      expect(res.body.message).toMatch(/exceed your entitlement/i);
     });
 
     it('returns 401 when unauthenticated', async () => {
@@ -637,7 +687,8 @@ describe('Leave Routes', () => {
         expect.objectContaining({ role: 'admin' }),
         'staff-001',
         'Annual',
-        25
+        25,
+        { reset: false }
       );
     });
 

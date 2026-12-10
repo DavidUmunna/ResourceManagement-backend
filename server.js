@@ -9,8 +9,10 @@ const cookieParser = require("cookie-parser");
 const helmet=require("helmet")
 require("./Global_Functions/checkExpiry");
 require("./Global_Functions/checkSkipRentalExpiry");
+require("./Global_Functions/taskReminders");
 // Custom modules
 const connectDB = require("./db");
+const { runStartupSeeds } = require("./services/startupSeeds.service");
 const cspmiddleware=require("./middlewares/csp")
 const auth=require("./middlewares/check-auth")
 const redis = require("redis");
@@ -31,6 +33,7 @@ const companyDataRoutes = require("./routes/v1/CompanyDataRoute");
 const supplierRoutes = require("./routes/v1/suppliers");
 const productRoutes = require("./routes/v1/products");
 const orderRoutes = require("./routes/v1/orders");
+const orderV2Routes = require("./routes/v2/order.routes");
 const userRoutes = require("./routes/v1/users");
 const signinRoutes = require("./routes/v1/signin");
 const adminUserRoutes = require("./routes/v1/admin_user");
@@ -50,6 +53,8 @@ const PaymentDetails=require("./routes/v1/PaymentRoute")
 const FileTrack=require("./routes/v2/FileTracking")
 const ComplianceLog=require("./routes/v2/ComplianceLog")
 const leaveRoutes=require("./routes/v2/leave.routes")
+const taskV2Routes=require("./routes/v2/task.routes")
+const kpiRoutes=require("./routes/v2/kpi.routes")
 const TenderRoutes = require("./routes/v1/tender")
 const aiRoutes = require("./ai/ai.routes")
 const swaggerUi = require("swagger-ui-express");
@@ -89,13 +94,15 @@ app.use(cspmiddleware)
 // Static file serving
 app.use("/uploads", express.static(path.join("uploads")));
 
-// Connect to database
-connectDB();
+// Connect to database, then insert any missing reference data.
+// A connection failure still rejects exactly as before; seeds never throw.
+connectDB().then(runStartupSeeds);
 
 // Route usage
 app.use("/api/supplier", supplierRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/v2/orders", orderV2Routes);
 app.use("/api/users", userRoutes);
 app.use("/api/signin", signinRoutes);
 app.use("/api/fileupload", uploadRoutes);
@@ -125,6 +132,8 @@ app.use("/api/paymentdetails",PaymentDetails)
 app.use("/api/v2/filetrack",FileTrack)
 app.use("/api/v2/compliance",ComplianceLog)
 app.use("/api/v2/leave",leaveRoutes)
+app.use("/api/v2/tasks",taskV2Routes)
+app.use("/api/v2/performance",kpiRoutes)
 app.use("/api/tenders", TenderRoutes)
 app.use("/api/ai", aiRoutes)
 

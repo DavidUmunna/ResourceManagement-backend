@@ -191,7 +191,7 @@ Docs are generated from JSDoc blocks in routes/controllers/models using `swagger
 ## Key Modules
 - **File tracking**: `routes/v2/FileTracking.js`, `services/FileTracking.service.js`, `repositories/FileTracking.repository.js`, `Global_Functions/checkExpiry.js` (daily expiry cron).
 - **Compliance logs**: `models/ComplianceLog.js`, `routes/v2/ComplianceLog.js`, `controllers/v2.controllers/ComplianceLog.controllers.js`, `services/ComplianceLog.service.js`, `repositories/ComplianceLog.repository.js`.
-- **Orders v2**: `routes/v2/order.routes.js`, `controllers/v2.controllers/orders.controllers.js`, `services/order.service.js`, `repositories/order.repository.js`. (The v2 order router is not mounted in `server.js`; the live PO create path is `POST /api/orders` in `routes/v1/orders.js`.)
+- **Orders v1/v2 migration**: `routes/v1/orders.js` is the canonical order implementation and is mounted at both `/api/orders` and `/api/v2/orders`. `routes/v2/order.routes.js` is a compatibility adapter, so all order endpoints have identical behavior during client migration.
 - **PO creation & duplicate prevention**: `services/purchaseOrderCreate.service.js` (create / precheck — every PO create path must go through it), `services/orderDedupe.service.js` (content fingerprint + atomic submission lock), `models/OrderSubmissionLock.js` (TTL lock), `services/attachmentCleanup.service.js` (attachment cascade / discard).
 - **Tender management**: `routes/v1/tender.js`, `services/tender.service.js`, `services/tenderUpload.service.js`, `repositories/tender.repository.js`, `repositories/documents.repository.js`, `repositories/drafts.repository.js`, `repositories/requirements.repository.js`, `repositories/checklist.repository.js`.
 - **Feedback**: `routes/v2/feedback.routes.js`, `services/FeedbackService.js`, `repositories/FeedbackRepository.js`, `models/Feedback.js`.
@@ -240,6 +240,30 @@ procurement_api/
 ├── maintenanceScripts/           # One-off migration/maintenance scripts
 └── __tests__/                    # Test suite (routes/v1, routes/v2, controllers, integration)
 ```
+
+## V1 → V2 migration compatibility
+
+Both versions remain available during migration. Deploy the compatibility layer before switching frontend clients, then retire v1 only after all consumers have moved.
+
+### Orders
+
+`/api/v2/orders` re-exports the canonical v1 order router. This is intentional: create/precheck, idempotency and duplicate protection, approvals, follow-ups, memos, exports, payment receipts, analytics, sharing and deletion all behave exactly like v1. The older unfinished v2 order controller/service draft is not used by this compatibility mount.
+
+### Tasks
+
+| V1 operation | V2 equivalent / behavior |
+|---|---|
+| `POST /api/tasks` | `POST /api/v2/tasks`; same fields and v1 statuses, plus optional size, priority, acceptance criteria and `cycle` |
+| `GET /api/tasks` | `GET /api/v2/tasks`; same default visibility for staff, department heads and admins. Add `page`/`limit` to opt into pagination |
+| `GET /api/tasks/:userId` | `GET /api/v2/tasks/users/:userId`; v2 `GET /:id` instead retrieves one task by task id |
+| `PATCH /api/tasks/:id` with `{ status }` | Same operation on `/api/v2/tasks/:id`; supports `Pending`, `In Progress` and legacy `Completed` |
+| `DELETE /api/tasks/:id` | `DELETE /api/v2/tasks/:id`; department head/HR only |
+| New reviewed workflow | `POST /:id/start`, `/submit`, `/review`, `/cancel`, blocker and extension endpoints |
+
+`Completed` remains supported for legacy clients and historical data. Reviewed v2 tasks finish as `Accepted`; both count as completed in department statistics. `Cancelled` is terminal and does not count as active or block department deletion. Legacy fields remain optional in Mongoose during migration, while both HTTP implementations continue to enforce required fields for newly created tasks.
+
+A task can be assigned to an open `ReviewCycle` using `cycle`. If the cycle defines departments, the task department must be included. Performance reads are limited to the user, HR, or an appropriate department head.
+
 
 ## Workflows
 

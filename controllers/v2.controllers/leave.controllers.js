@@ -1,5 +1,6 @@
 const leaveService = require('../../services/leave.service');
 const { LeaveValidator } = require('../../services/validation/LeaveValidator');
+const { LEAVE_TYPES, LEAVE_CATEGORIES } = require('../../constants/leave.constants');
 
 const validator = new LeaveValidator();
 
@@ -8,10 +9,15 @@ const ERROR_MAP = {
   NOT_FOUND: [404, 'Leave request not found'],
   FORBIDDEN: [403, 'Access denied'],
   INSUFFICIENT_BALANCE: [400, 'Insufficient leave balance for the requested period'],
-  EXCEEDS_POLICY: [400, 'Requested days exceed the organisation policy limit for this leave type'],
+  EXCEEDS_POLICY: [400, 'Requested days exceed your entitlement for this leave type'],
+  CATEGORY_NOT_SET: [400, "Your leave category hasn't been set. Please contact HR before requesting annual leave."],
+  INVALID_CATEGORY: [400, `Category must be one of: ${LEAVE_CATEGORIES.join(', ')}, or null`],
   INVALID_DATE_RANGE: [400, 'Date range produces zero working days'],
   NOT_PENDING: [400, 'Request is not in Pending status'],
   CANNOT_CANCEL: [400, 'Only pending requests can be cancelled'],
+  OWN_REQUEST: [403, 'You cannot approve or disapprove your own leave request'],
+  SUPERVISOR_NOT_FOUND: [400, 'The supervisor you picked was not found'],
+  RELIEVER_NOT_FOUND: [400, 'The reliever you picked was not found'],
 };
 
 function handleError(res, error, context) {
@@ -27,7 +33,7 @@ function handleError(res, error, context) {
 
 exports.createRequest = async (req, res) => {
   try {
-    const validation = validator.validateRequest(req.body);
+    const validation = validator.validateRequest({ ...req.body, applicantId: req.user.userId });
     if (!validation.isValid) {
       return res.status(400).json({ success: false, errors: validation.errors });
     }
@@ -133,16 +139,35 @@ exports.getPolicy = async (req, res) => {
 
 exports.updatePolicy = async (req, res) => {
   try {
-    const allowed = ['Annual', 'Sick', 'Maternity', 'Paternity', 'Emergency', 'Unpaid'];
-    const updates = {};
-    for (const key of allowed) {
-      if (req.body[key] !== undefined) {
-        const val = Number(req.body[key]);
-        if (!Number.isFinite(val) || val < 0) {
-          return res.status(400).json({ success: false, message: `${key} must be a non-negative number` });
-        }
-        updates[key] = val;
+    // Annual is set per category (AnnualByCategory); every other type is one number.
+    const parseDays = (key, raw) => {
+      const val = Number(raw);
+      if (raw === null || raw === '' || !Number.isInteger(val) || val < 0) {
+        throw Object.assign(new Error('BAD_POLICY_VALUE'), { key });
       }
+      return val;
+    };
+    const updates = {};
+    try {
+      for (const key of LEAVE_TYPES.filter((t) => t !== 'Annual')) {
+        if (req.body[key] !== undefined) updates[key] = parseDays(key, req.body[key]);
+      }
+      const byCategory = req.body.AnnualByCategory;
+      if (byCategory !== undefined) {
+        if (!byCategory || typeof byCategory !== 'object') {
+          throw Object.assign(new Error('BAD_POLICY_VALUE'), { key: 'AnnualByCategory' });
+        }
+        updates.AnnualByCategory = {};
+        for (const category of LEAVE_CATEGORIES) {
+          if (byCategory[category] !== undefined) {
+            updates.AnnualByCategory[category] = parseDays(`Annual (${category})`, byCategory[category]);
+          }
+        }
+        if (Object.keys(updates.AnnualByCategory).length === 0) delete updates.AnnualByCategory;
+      }
+    } catch (err) {
+      if (err.message !== 'BAD_POLICY_VALUE') throw err;
+      return res.status(400).json({ success: false, message: `${err.key} must be a whole number of days, 0 or more` });
     }
     if (Object.keys(updates).length === 0) {
       return res.status(400).json({ success: false, message: 'No valid leave type values provided' });
@@ -160,15 +185,56 @@ exports.updateEntitlement = async (req, res) => {
     if (!validation.isValid) {
       return res.status(400).json({ success: false, errors: validation.errors });
     }
-    const { leaveType, entitlement } = req.body;
+    const { leaveType, entitlement, reset, carriedOver } = req.body;
+    if (carriedOver !== undefined) {
+      const carried = await leaveService.setCarriedOver(req.user, req.params.userId, leaveType, carriedOver);
+      return res.status(200).json({ success: true, data: carried.data });
+    }
     const result = await leaveService.updateEntitlement(
       req.user,
       req.params.userId,
       leaveType,
-      entitlement
+      entitlement,
+      { reset: reset === true }
     );
     return res.status(200).json({ success: true, data: result.data });
   } catch (error) {
     return handleError(res, error, 'updateEntitlement');
+  }
+};
+
+exports.setCategory = async (req, res) => {
+  try {
+    if (!('category' in (req.body || {}))) {
+      return res.status(400).json({ success: false, message: 'category is required (use null to clear it)' });
+    }
+    const result = await leaveService.setCategory(req.user, req.params.userId, req.body.category);
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (error) {
+    if (error.name === 'CastError') return res.status(404).json({ success: false, message: 'User not found' });
+    return handleError(res, error, 'setCategory');
+  }
+};
+
+exports.updateEmployeeDetails = async (req, res) => {
+  try {
+    const validation = validator.validateEmployeeDetails(req.body || {});
+    if (!validation.isValid) {
+      return res.status(400).json({ success: false, errors: validation.errors });
+    }
+    const result = await leaveService.updateEmployeeDetails(req.user, req.params.userId, validation.fields);
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (error) {
+    if (error.name === 'CastError') return res.status(404).json({ success: false, message: 'User not found' });
+    return handleError(res, error, 'updateEmployeeDetails');
+  }
+};
+
+exports.listColleagues = async (req, res) => {
+  try {
+    const result = await leaveService.listColleagues(req.user);
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (error) {
+    return handleError(res, error, 'listColleagues');
   }
 };

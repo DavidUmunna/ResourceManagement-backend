@@ -1,6 +1,27 @@
 const leaveRepository = require('../repositories/leave.repository');
 const User = require('../models/users_');
-const { LeaveStatus, ADMIN_ROLES } = require('../constants/leave.constants');
+const {
+  LeaveStatus,
+  LeaveType,
+  ADMIN_ROLES,
+  LEAVE_CATEGORIES,
+  ApprovalStage,
+  APPROVAL_STAGES,
+  ApprovalDecision,
+  MD_ROLES,
+  HR_ROLES,
+  NOTICE_DAYS,
+  NOTICE_LEAVE_TYPES,
+} = require('../constants/leave.constants');
+
+// Retired types still on old requests, and the balance their days count against.
+// Paternity and Sick no longer have an allowance, so old requests of those types are treated
+// like Unpaid: they can still be approved or cancelled but don't use up any balance.
+const LEGACY_TYPE_REPLACEMENTS = {
+  Emergency: LeaveType.CASUAL,
+  Paternity: LeaveType.UNPAID,
+  Sick: LeaveType.UNPAID,
+};
 const ExcelJS = require('exceljs');
 
 // Count weekdays (Mon–Fri) between two dates inclusive
@@ -15,9 +36,154 @@ function computeWorkingDays(start, end) {
   return count;
 }
 
+// First weekday after `date` — the "date of resumption" on the form
+function nextWorkingDay(date) {
+  const d = new Date(date);
+  do d.setDate(d.getDate() + 1);
+  while (d.getDay() === 0 || d.getDay() === 6);
+  return d;
+}
+
+// Old requests may carry a retired type; their days count against its replacement.
+const balanceTypeFor = (leaveType) => LEGACY_TYPE_REPLACEMENTS[leaveType] || leaveType;
+
+// What the employee may take this year: the entitlement plus days HR carried over.
+const allowanceOf = (block) => (block?.entitlement || 0) + (block?.carriedOver || 0);
+
+const isAdmin = (user) => ADMIN_ROLES.includes(user.role);
+// HR keeps the employee details and carry-over on the form up to date.
+const canManageRecords = (user) => isAdmin(user) || HR_ROLES.includes(user.role);
+const sameId = (a, b) => Boolean(a && b) && String(a._id || a) === String(b._id || b);
+
+function leaveError(code, detail) {
+  const err = new Error(code);
+  err.detail = detail;
+  return err;
+}
+
+/**
+ * Throws if `days` more working days of `leaveType` would go over the user's allowance
+ * (their entitlement — category policy value or admin override — plus days carried over).
+ * With `countPending`, days in other Pending requests count too, so several requests can't
+ * add up to more than the allowance.
+ */
+async function assertAllowance(userId, year, leaveType, days, { countPending = true, excludeRequestId = null } = {}) {
+  const balance = await leaveRepository.getOrCreateBalance(userId, year);
+  const block = balance[leaveType];
+  const { taken, override } = block;
+  const allowance = allowanceOf(block);
+
+  if (leaveType === LeaveType.ANNUAL && !override && !(await leaveRepository.getUserCategory(userId))) {
+    throw leaveError('CATEGORY_NOT_SET', {
+      reason: "Your leave category hasn't been set, so annual leave can't be requested yet. Please contact HR.",
+    });
+  }
+
+  if (days > allowance) {
+    throw leaveError('EXCEEDS_POLICY', {
+      reason: `A single ${leaveType} leave request can't be more than your ${allowance}-working-day allowance.`,
+      entitlement: allowance,
+      requested: days,
+    });
+  }
+
+  const pending = countPending
+    ? await leaveRepository.pendingDays(userId, year, leaveType, excludeRequestId)
+    : 0;
+  if (taken + pending + days > allowance) {
+    const remaining = Math.max(0, allowance - taken - pending);
+    throw leaveError('INSUFFICIENT_BALANCE', {
+      reason:
+        `Your ${leaveType} allowance is ${allowance} working day(s): ${taken} taken` +
+        (pending ? `, ${pending} waiting for approval` : '') +
+        `. You can request up to ${remaining} more.`,
+      entitlement: allowance,
+      taken,
+      pending,
+      requested: days,
+      remaining,
+    });
+  }
+}
+
+// ── Approval chain ───────────────────────────────────────────────────────────
+
+// Requests from before the chain existed have no stage; HR decides them.
+const currentStage = (request) => request.stage || ApprovalStage.HR;
+
+/**
+ * Can `currentUser` decide `request` at its current step?
+ * Returns { onBehalf } when they can, null when they can't.
+ * Nobody decides their own request, admins included.
+ */
+async function authorityAt(currentUser, request) {
+  if (sameId(request.user, currentUser.userId)) return null;
+  const stage = currentStage(request);
+
+  let own = false;
+  if (stage === ApprovalStage.SUPERVISOR) own = sameId(request.supervisor, currentUser.userId);
+  else if (stage === ApprovalStage.HOD) {
+    own = sameId(await leaveRepository.departmentHeadOf(request.user.Department), currentUser.userId);
+  } else if (stage === ApprovalStage.MD) own = MD_ROLES.includes(currentUser.role);
+  else if (stage === ApprovalStage.HR) own = HR_ROLES.includes(currentUser.role);
+
+  if (own) return { onBehalf: false };
+  if (isAdmin(currentUser)) return { onBehalf: true };
+  return null;
+}
+
+/**
+ * The step after `fromStage`, skipping any whose approver has nothing to add:
+ * the head of department when they already signed (e.g. as supervisor) or are the applicant,
+ * and the MD step when a Director already signed or applied. HR is never skipped.
+ * Returns { stage, skipped: [approval records] }.
+ */
+async function nextStage(request, fromStage, signatures) {
+  const signers = signatures.filter((a) => a.decision === ApprovalDecision.APPROVED && !a.onBehalf && a.by);
+  const signedBy = (id) => signers.some((a) => sameId(a.by, id));
+  const skipped = [];
+  const skip = (stage, comment) =>
+    skipped.push({ stage, decision: ApprovalDecision.SKIPPED, comment, at: new Date() });
+
+  for (const stage of APPROVAL_STAGES.slice(APPROVAL_STAGES.indexOf(fromStage) + 1)) {
+    if (stage === ApprovalStage.HOD) {
+      const head = await leaveRepository.departmentHeadOf(request.user.Department);
+      if (head && sameId(head, request.user)) { skip(stage, 'Applicant is the head of department'); continue; }
+      if (head && signedBy(head)) { skip(stage, 'Head of department already signed'); continue; }
+    } else if (stage === ApprovalStage.MD) {
+      if (MD_ROLES.includes(request.user.role)) { skip(stage, 'Applicant is a Director'); continue; }
+      const signerIds = signers.map((a) => a.by);
+      if (signerIds.length && (await User.exists({ _id: { $in: signerIds }, role: { $in: MD_ROLES } }))) {
+        skip(stage, 'A Director already signed');
+        continue;
+      }
+    }
+    return { stage, skipped };
+  }
+  return { stage: null, skipped };
+}
+
+async function signature(currentUser, stage, decision, comment, onBehalf) {
+  const me = await User.findById(currentUser.userId).select('name').lean();
+  return {
+    stage,
+    decision,
+    by: currentUser.userId,
+    byName: me?.name || '',
+    onBehalf,
+    comment: comment || '',
+    at: new Date(),
+  };
+}
+
 exports.createRequest = async (userId, payload) => {
   const user = await User.findById(userId);
   if (!user) throw new Error('USER_NOT_FOUND');
+
+  if (!(await leaveRepository.userExists(payload.supervisor))) throw new Error('SUPERVISOR_NOT_FOUND');
+  if (payload.reliever && !(await leaveRepository.userExists(payload.reliever))) {
+    throw new Error('RELIEVER_NOT_FOUND');
+  }
 
   const start = new Date(payload.startDate);
   const end = new Date(payload.endDate);
@@ -25,38 +191,27 @@ exports.createRequest = async (userId, payload) => {
   if (daysRequested < 1) throw new Error('INVALID_DATE_RANGE');
 
   const year = start.getFullYear();
+  const balanceType = balanceTypeFor(payload.leaveType);
 
-  if (payload.leaveType !== 'Unpaid') {
-    const [balance, policy] = await Promise.all([
-      leaveRepository.getOrCreateBalance(userId, year),
-      leaveRepository.getPolicy(),
-    ]);
-
-    const policyMax = policy[payload.leaveType] ?? 0;
-    const { taken } = balance[payload.leaveType];
-
-    // Policy is the hard ceiling — a manually raised balance entitlement cannot exceed it
-    if (daysRequested > policyMax) {
-      const err = new Error('EXCEEDS_POLICY');
-      err.detail = {
-        reason: `A single ${payload.leaveType} leave request cannot exceed ${policyMax} working days as set by the organisation policy.`,
-        policy: { [payload.leaveType]: policyMax },
-        requested: daysRequested,
-      };
-      throw err;
-    }
-    if (taken + daysRequested > policyMax) {
-      const err = new Error('INSUFFICIENT_BALANCE');
-      err.detail = {
-        reason: `You have ${taken} day(s) already taken. Requesting ${daysRequested} more would exceed your ${policyMax}-day ${payload.leaveType} entitlement.`,
-        policy: { [payload.leaveType]: policyMax },
-        taken,
-        requested: daysRequested,
-        remaining: policyMax - taken,
-      };
-      throw err;
-    }
+  if (balanceType !== LeaveType.UNPAID) {
+    await assertAllowance(userId, year, balanceType, daysRequested);
   }
+
+  // The figures printed on the form, as they stood when the employee applied
+  const balance = await leaveRepository.getOrCreateBalance(userId, year);
+  const block = balance[balanceType] || {};
+  const snapshot = {
+    entitlement: block.entitlement ?? null,
+    carriedOver: block.carriedOver ?? 0,
+    taken: block.taken ?? 0,
+    pending: await leaveRepository.pendingDays(userId, year, balanceType),
+  };
+
+  // Planned leave should be applied for at least two weeks ahead; shorter notice is flagged.
+  const noticeCutoff = new Date();
+  noticeCutoff.setHours(0, 0, 0, 0);
+  noticeCutoff.setDate(noticeCutoff.getDate() + NOTICE_DAYS);
+  const shortNotice = NOTICE_LEAVE_TYPES.includes(payload.leaveType) && start < noticeCutoff;
 
   const request = await leaveRepository.createRequest({
     user: userId,
@@ -65,18 +220,40 @@ exports.createRequest = async (userId, payload) => {
     endDate: end,
     daysRequested,
     reason: payload.reason,
+    supervisor: payload.supervisor,
+    reliever: payload.reliever || null,
+    leaveAddress: payload.leaveAddress,
+    declaredAt: new Date(),
+    shortNotice,
+    snapshot,
+    stage: ApprovalStage.SUPERVISOR,
   });
 
   return { data: request };
 };
 
+// Filter for the requests `currentUser` can decide right now
+async function awaitingFilter(currentUser) {
+  const base = { status: LeaveStatus.PENDING, user: { $ne: currentUser.userId } };
+  if (isAdmin(currentUser)) return base;
+
+  const or = [{ stage: ApprovalStage.SUPERVISOR, supervisor: currentUser.userId }];
+  const members = await leaveRepository.membersOfDepartmentsHeadedBy(currentUser.userId);
+  if (members.length) or.push({ stage: ApprovalStage.HOD, user: { $in: members, $ne: currentUser.userId } });
+  if (MD_ROLES.includes(currentUser.role)) or.push({ stage: ApprovalStage.MD });
+  if (HR_ROLES.includes(currentUser.role)) or.push({ stage: ApprovalStage.HR }, { stage: null });
+  return { ...base, $or: or };
+}
+
 exports.getRequests = async (currentUser, query = {}) => {
-  const filter = ADMIN_ROLES.includes(currentUser.role) ? {} : { user: currentUser.userId };
+  const { status, leaveType, userId, startDate, endDate, page, limit, scope } = query;
 
-  const { status, leaveType, userId, startDate, endDate, page, limit } = query;
+  let filter;
+  if (scope === 'awaiting') filter = await awaitingFilter(currentUser);
+  else filter = isAdmin(currentUser) ? {} : { user: currentUser.userId };
 
-  if (userId && ADMIN_ROLES.includes(currentUser.role)) filter.user = userId;
-  if (status)   filter.status    = status;
+  if (userId && isAdmin(currentUser)) filter.user = userId;
+  if (status && scope !== 'awaiting') filter.status = status;
   if (leaveType) filter.leaveType = leaveType;
   if (startDate || endDate) {
     filter.startDate = {};
@@ -106,55 +283,136 @@ exports.getRequestById = async (currentUser, requestId) => {
   const request = await leaveRepository.getRequestById(requestId);
   if (!request) throw new Error('NOT_FOUND');
 
-  const isAdmin = ADMIN_ROLES.includes(currentUser.role);
-  const isOwner = request.user._id.toString() === currentUser.userId;
-  if (!isAdmin && !isOwner) throw new Error('FORBIDDEN');
+  const me = currentUser.userId;
+  const involved =
+    isAdmin(currentUser) ||
+    HR_ROLES.includes(currentUser.role) ||
+    sameId(request.user, me) ||
+    sameId(request.supervisor, me) ||
+    sameId(request.reliever, me) ||
+    (request.approvals || []).some((a) => sameId(a.by, me)) ||
+    (request.status === LeaveStatus.PENDING && (await authorityAt(currentUser, request)));
+  if (!involved) throw new Error('FORBIDDEN');
 
   return { data: request };
 };
 
-exports.approveRequest = async (currentUser, requestId, adminComment) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
-
+/**
+ * Signs the request's current step. Supervisor, HOD and MD pass it on to the next step;
+ * HR's approval is final: the days come off the balance and the resumption date is set.
+ */
+exports.approveRequest = async (currentUser, requestId, comment) => {
   const request = await leaveRepository.getRequestById(requestId);
   if (!request) throw new Error('NOT_FOUND');
   if (request.status !== LeaveStatus.PENDING) throw new Error('NOT_PENDING');
+  if (sameId(request.user, currentUser.userId)) throw new Error('OWN_REQUEST');
 
-  const updated = await leaveRepository.updateRequest(requestId, {
-    status: LeaveStatus.APPROVED,
-    approvedBy: currentUser.userId,
-    approvedAt: new Date(),
-    adminComment: adminComment || '',
-  });
+  const authority = await authorityAt(currentUser, request);
+  if (!authority) throw new Error('FORBIDDEN');
 
+  const stage = currentStage(request);
+  // Conditional on the step we read, so two approvers can't both sign it.
+  const from = { status: LeaveStatus.PENDING, stage: request.stage ?? null };
+  const sig = await signature(currentUser, stage, ApprovalDecision.APPROVED, comment, authority.onBehalf);
+
+  if (stage !== ApprovalStage.HR) {
+    const next = await nextStage(request, stage, [...(request.approvals || []), sig]);
+    const updated = await leaveRepository.transitionRequest(requestId, from, {
+      $set: { stage: next.stage },
+      $push: { approvals: { $each: [sig, ...next.skipped] } },
+    });
+    if (!updated) throw new Error('NOT_PENDING');
+    return { data: updated };
+  }
+
+  // ── Final step: HR ──
+  const userId = request.user._id;
   const year = new Date(request.startDate).getFullYear();
-  await leaveRepository.getOrCreateBalance(request.user._id, year);
-  await leaveRepository.incrementTaken(
-    request.user._id,
-    year,
-    request.leaveType,
-    request.daysRequested
-  );
+  const balanceType = balanceTypeFor(request.leaveType);
+
+  // Re-check: the entitlement may have dropped (category change, policy edit) since the
+  // request was made. Other pending requests aren't counted — this one goes first.
+  if (balanceType !== LeaveType.UNPAID) {
+    await assertAllowance(userId, year, balanceType, request.daysRequested, { countPending: false });
+  } else {
+    await leaveRepository.getOrCreateBalance(userId, year);
+  }
+
+  const resumptionDate = nextWorkingDay(request.endDate);
+  const updated = await leaveRepository.transitionRequest(requestId, from, {
+    $set: {
+      status: LeaveStatus.APPROVED,
+      stage: null,
+      approvedBy: currentUser.userId,
+      approvedAt: new Date(),
+      adminComment: comment || '',
+      'hrConfirmation.resumptionDate': resumptionDate,
+    },
+    $push: { approvals: sig },
+  });
+  if (!updated) throw new Error('NOT_PENDING');
+
+  const counted = await leaveRepository.incrementTaken(userId, year, balanceType, request.daysRequested, {
+    capAtEntitlement: balanceType !== LeaveType.UNPAID,
+  });
+  if (!counted) {
+    // Another approval used up the balance in the meantime: put this request back.
+    await leaveRepository.transitionRequest(requestId, LeaveStatus.APPROVED, {
+      $set: {
+        status: LeaveStatus.PENDING,
+        stage: request.stage ?? null,
+        approvedBy: null,
+        approvedAt: null,
+        'hrConfirmation.resumptionDate': null,
+      },
+      $pop: { approvals: 1 },
+    });
+    throw leaveError('INSUFFICIENT_BALANCE', {
+      reason: `Approving this would take the employee over their ${balanceType} entitlement.`,
+    });
+  }
+
+  // "Confirmed leave balance": what's left of this type after this leave
+  const confirmedBalance = balanceType === LeaveType.UNPAID
+    ? null
+    : allowanceOf(counted[balanceType]) - counted[balanceType].taken;
+  const final = await leaveRepository.updateRequest(requestId, {
+    'hrConfirmation.confirmedBalance': confirmedBalance,
+  });
 
   // Reflect on-leave status on the user record immediately
-  await User.findByIdAndUpdate(request.user._id, { WorkStatus: 'On-Leave' });
+  await User.findByIdAndUpdate(userId, { WorkStatus: 'On-Leave' });
 
-  return { data: updated };
+  return { data: final };
 };
 
-exports.rejectRequest = async (currentUser, requestId, adminComment) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
-
+// Disapproval at any step ends the request.
+exports.rejectRequest = async (currentUser, requestId, comment) => {
   const request = await leaveRepository.getRequestById(requestId);
   if (!request) throw new Error('NOT_FOUND');
   if (request.status !== LeaveStatus.PENDING) throw new Error('NOT_PENDING');
+  if (sameId(request.user, currentUser.userId)) throw new Error('OWN_REQUEST');
 
-  const updated = await leaveRepository.updateRequest(requestId, {
-    status: LeaveStatus.REJECTED,
-    approvedBy: currentUser.userId,
-    approvedAt: new Date(),
-    adminComment: adminComment || '',
-  });
+  const authority = await authorityAt(currentUser, request);
+  if (!authority) throw new Error('FORBIDDEN');
+
+  const stage = currentStage(request);
+  const sig = await signature(currentUser, stage, ApprovalDecision.DISAPPROVED, comment, authority.onBehalf);
+  const updated = await leaveRepository.transitionRequest(
+    requestId,
+    { status: LeaveStatus.PENDING, stage: request.stage ?? null },
+    {
+      $set: {
+        status: LeaveStatus.REJECTED,
+        stage: null,
+        approvedBy: currentUser.userId,
+        approvedAt: new Date(),
+        adminComment: comment || '',
+      },
+      $push: { approvals: sig },
+    }
+  );
+  if (!updated) throw new Error('NOT_PENDING');
 
   return { data: updated };
 };
@@ -163,18 +421,35 @@ exports.cancelRequest = async (currentUser, requestId) => {
   const request = await leaveRepository.getRequestById(requestId);
   if (!request) throw new Error('NOT_FOUND');
 
-  const isAdmin = ADMIN_ROLES.includes(currentUser.role);
+  const admin = isAdmin(currentUser);
   const isOwner = request.user._id.toString() === currentUser.userId;
-  if (!isAdmin && !isOwner) throw new Error('FORBIDDEN');
+  if (!admin && !isOwner) throw new Error('FORBIDDEN');
   // Non-admins can only cancel their own Pending requests
-  if (!isAdmin && request.status !== LeaveStatus.PENDING) throw new Error('CANNOT_CANCEL');
+  if (!admin && request.status !== LeaveStatus.PENDING) throw new Error('CANNOT_CANCEL');
+  if (request.status === LeaveStatus.CANCELLED) return { data: request };
 
-  const updated = await leaveRepository.updateRequest(requestId, {
+  // Conditional on the status we read, so a double click can't refund twice.
+  const updated = await leaveRepository.transitionRequest(requestId, request.status, {
     status: LeaveStatus.CANCELLED,
+    stage: null,
   });
+  if (!updated) throw new Error('CANNOT_CANCEL');
+
+  // Days from an approved request go back to the employee's balance.
+  if (request.status === LeaveStatus.APPROVED) await refundTaken(request);
 
   return { data: updated };
 };
+
+async function refundTaken(request) {
+  const year = new Date(request.startDate).getFullYear();
+  await leaveRepository.incrementTaken(
+    request.user._id,
+    year,
+    balanceTypeFor(request.leaveType),
+    -request.daysRequested
+  );
+}
 
 exports.deleteRequest = async (currentUser, requestId) => {
   if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
@@ -182,21 +457,72 @@ exports.deleteRequest = async (currentUser, requestId) => {
   const request = await leaveRepository.getRequestById(requestId);
   if (!request) throw new Error('NOT_FOUND');
 
-  await leaveRepository.deleteRequest(requestId);
+  const deleted = await leaveRepository.deleteRequest(requestId);
+  // Deleting an approved request removes it as if it never happened, so refund its days.
+  if (deleted && deleted.status === LeaveStatus.APPROVED) await refundTaken(request);
   return { success: true };
 };
 
 exports.getBalance = async (currentUser, targetUserId) => {
   const userId = targetUserId || currentUser.userId;
 
-  const isAdmin = ADMIN_ROLES.includes(currentUser.role);
-  if (targetUserId && targetUserId !== currentUser.userId && !isAdmin) {
+  if (targetUserId && targetUserId !== currentUser.userId && !canManageRecords(currentUser)) {
     throw new Error('FORBIDDEN');
   }
 
   const year = new Date().getFullYear();
-  const balance = await leaveRepository.getOrCreateBalance(userId, year);
-  return { data: balance };
+  const [balance, employee] = await Promise.all([
+    leaveRepository.getOrCreateBalance(userId, year),
+    leaveRepository.getEmployee(userId),
+  ]);
+  if (!employee) throw new Error('USER_NOT_FOUND');
+  const {
+    leaveCategory = null, employeeId = '', joiningDate = null, position = '', name, Department, _id, role, createdAt,
+  } = employee;
+  return {
+    data: {
+      ...balance.toObject({ virtuals: true }),
+      leaveCategory,
+      // Employee details printed at the top of form LF 01. employeeId / position / joiningDate
+      // are what HR entered; _id, role and createdAt are shown in their place until then.
+      employee: { _id, name, Department, employeeId, joiningDate, position, role, createdAt },
+    },
+  };
+};
+
+// HR enters "accrued days from previous leave year" by hand.
+exports.setCarriedOver = async (currentUser, targetUserId, leaveType, days) => {
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
+  if (!(await leaveRepository.userExists(targetUserId))) throw new Error('USER_NOT_FOUND');
+  const updated = await leaveRepository.setCarriedOver(targetUserId, new Date().getFullYear(), leaveType, days);
+  return { data: updated };
+};
+
+// Staff ID, date of joining and position, as printed on the form.
+exports.updateEmployeeDetails = async (currentUser, targetUserId, fields) => {
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
+  const user = await leaveRepository.setEmployeeDetails(targetUserId, fields);
+  if (!user) throw new Error('USER_NOT_FOUND');
+  return { data: user };
+};
+
+// People an employee can name as supervisor or reliever.
+exports.listColleagues = async (currentUser) => {
+  const people = await leaveRepository.listColleagues(currentUser.userId);
+  return { data: people };
+};
+
+// Admin sets (or clears, with null) a user's staff category. Their current-year
+// entitlements follow immediately, except any an admin has overridden.
+exports.setCategory = async (currentUser, targetUserId, category) => {
+  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
+  if (category !== null && !LEAVE_CATEGORIES.includes(category)) throw new Error('INVALID_CATEGORY');
+
+  const user = await leaveRepository.setUserCategory(targetUserId, category);
+  if (!user) throw new Error('USER_NOT_FOUND');
+
+  const balance = await leaveRepository.getOrCreateBalance(targetUserId, new Date().getFullYear());
+  return { data: { user, balance: { ...balance.toObject({ virtuals: true }), leaveCategory: category } } };
 };
 
 exports.getPolicy = async () => {
@@ -210,7 +536,9 @@ exports.updatePolicy = async (currentUser, updates) => {
   return { data: policy };
 };
 
-exports.updateEntitlement = async (currentUser, targetUserId, leaveType, entitlement) => {
+// Admin override of one user's entitlement for one leave type this year.
+// With `reset`, the override is dropped and the type goes back to the policy/category value.
+exports.updateEntitlement = async (currentUser, targetUserId, leaveType, entitlement, { reset = false } = {}) => {
   if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
 
   const user = await User.findById(targetUserId);
@@ -218,7 +546,9 @@ exports.updateEntitlement = async (currentUser, targetUserId, leaveType, entitle
 
   const year = new Date().getFullYear();
   await leaveRepository.getOrCreateBalance(targetUserId, year);
-  const updated = await leaveRepository.setEntitlement(targetUserId, year, leaveType, entitlement);
+  const updated = reset
+    ? await leaveRepository.clearOverride(targetUserId, year, leaveType)
+    : await leaveRepository.setEntitlement(targetUserId, year, leaveType, entitlement);
 
   return { data: updated };
 };

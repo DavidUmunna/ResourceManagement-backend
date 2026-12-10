@@ -1,11 +1,23 @@
 const LeaveRequest = require('../models/LeaveRequest');
 const LeaveBalance = require('../models/LeaveBalance');
 const LeavePolicy = require('../models/LeavePolicy');
-const { DEFAULT_ENTITLEMENTS } = require('../constants/leave.constants');
+const User = require('../models/users_');
+const Department = require('../models/Department');
+const {
+  LEAVE_TYPES,
+  LEAVE_CATEGORIES,
+  LeaveStatus,
+  DEFAULT_ANNUAL_BY_CATEGORY,
+  DEFAULT_FLAT_ENTITLEMENTS,
+} = require('../constants/leave.constants');
 
+const PERSON = 'name email Department position';
 const REQUEST_POPULATE = [
-  { path: 'user', select: 'name email Department WorkStatus' },
+  // role and createdAt stand in for position / date of joining until HR enters them
+  { path: 'user', select: 'name email Department WorkStatus leaveCategory employeeId joiningDate position role createdAt' },
   { path: 'approvedBy', select: 'name email' },
+  { path: 'supervisor', select: PERSON },
+  { path: 'reliever', select: PERSON },
 ];
 
 exports.createRequest = async (payload) => {
@@ -37,24 +49,68 @@ exports.deleteRequest = async (id) => {
   return LeaveRequest.findByIdAndDelete(id);
 };
 
+/**
+ * Working-day entitlement for every leave type, for a user in `category`.
+ * Annual depends on the category (0 when the user has none — they can't take annual leave
+ * until HR sets it); every other type is the same for everyone.
+ */
+function entitlementsFor(policy, category) {
+  const p = policy || {};
+  const out = {};
+  for (const type of LEAVE_TYPES) {
+    if (type === 'Annual') {
+      out[type] = LEAVE_CATEGORIES.includes(category)
+        ? p.AnnualByCategory?.[category] ?? DEFAULT_ANNUAL_BY_CATEGORY[category]
+        : 0;
+    } else {
+      out[type] = p[type] ?? DEFAULT_FLAT_ENTITLEMENTS[type];
+    }
+  }
+  return out;
+}
+exports.entitlementsFor = entitlementsFor;
+
+exports.getUserCategory = async (userId) => {
+  const user = await User.findById(userId).select('leaveCategory').lean();
+  return user?.leaveCategory ?? null;
+};
+
+/**
+ * Returns the user's balance for `year`, creating it if needed, with every entitlement
+ * that an admin hasn't overridden brought in line with the current policy and the user's
+ * category. That is what makes a category change or a policy edit take effect.
+ *
+ * Past years are left as they were (history shouldn't change when the policy does).
+ */
 exports.getOrCreateBalance = async (userId, year) => {
+  const [policy, category] = await Promise.all([exports.getPolicy(), exports.getUserCategory(userId)]);
+  const target = entitlementsFor(policy, category);
+
   let balance = await LeaveBalance.findOne({ user: userId, year });
   if (!balance) {
-    // Seed entitlements from the live policy; fall back to hardcoded defaults if no policy exists yet
-    const policy = await LeavePolicy.findOne().lean();
-    const p = policy || DEFAULT_ENTITLEMENTS;
-    balance = await LeaveBalance.create({
-      user: userId,
-      year,
-      Annual:    { entitlement: p.Annual,    taken: 0 },
-      Sick:      { entitlement: p.Sick,      taken: 0 },
-      Maternity: { entitlement: p.Maternity, taken: 0 },
-      Paternity: { entitlement: p.Paternity, taken: 0 },
-      Emergency: { entitlement: p.Emergency, taken: 0 },
-      Unpaid:    { entitlement: p.Unpaid ?? 0, taken: 0 },
-    });
+    try {
+      return await LeaveBalance.create({
+        user: userId,
+        year,
+        ...Object.fromEntries(LEAVE_TYPES.map((t) => [t, { entitlement: target[t], taken: 0 }])),
+      });
+    } catch (err) {
+      // Two requests created it at the same time; use the one that won.
+      if (err.code !== 11000) throw err;
+      balance = await LeaveBalance.findOne({ user: userId, year });
+    }
   }
-  return balance;
+
+  if (year < new Date().getFullYear()) return balance;
+
+  const $set = {};
+  for (const type of LEAVE_TYPES) {
+    const block = balance[type] || {};
+    if (block.override) continue;
+    if (block.entitlement !== target[type]) $set[`${type}.entitlement`] = target[type];
+  }
+  if (Object.keys($set).length === 0) return balance;
+  return LeaveBalance.findOneAndUpdate({ _id: balance._id }, { $set }, { new: true });
 };
 
 // Returns the single policy document, creating it with defaults if it doesn't exist yet
@@ -64,10 +120,17 @@ exports.getPolicy = async () => {
   return policy;
 };
 
+/**
+ * updates: { AnnualByCategory?: { SENIOR: 15, ... }, Casual?: 3, ... } — already validated.
+ * Only the keys given are changed.
+ */
 exports.updatePolicy = async (updates) => {
-  let policy = await LeavePolicy.findOne();
-  if (!policy) policy = new LeavePolicy({});
-  Object.assign(policy, updates);
+  const policy = await exports.getPolicy();
+  const { AnnualByCategory, ...flat } = updates;
+  for (const [category, value] of Object.entries(AnnualByCategory || {})) {
+    policy.set(`AnnualByCategory.${category}`, value);
+  }
+  for (const [type, value] of Object.entries(flat)) policy.set(type, value);
   await policy.save();
   return policy;
 };
@@ -76,19 +139,121 @@ exports.getBalanceByUser = async (userId, year) => {
   return LeaveBalance.findOne({ user: userId, year }).populate('user', 'name email Department WorkStatus');
 };
 
-// Increment or decrement `taken` for a leave type (use positive delta to add, negative to refund)
-exports.incrementTaken = async (userId, year, leaveType, delta) => {
+// Increment or decrement `taken` for a leave type (use positive delta to add, negative to refund).
+// With capAtEntitlement, only applies if taken + delta stays within the entitlement, checked
+// atomically in the same update; returns null when it wouldn't fit.
+// A refund never takes `taken` below 0.
+exports.incrementTaken = async (userId, year, leaveType, delta, { capAtEntitlement = false } = {}) => {
+  const filter = { user: userId, year };
+  if (capAtEntitlement) {
+    // Allowance = entitlement + days carried over from last year
+    filter.$expr = {
+      $lte: [
+        { $add: [`$${leaveType}.taken`, delta] },
+        { $add: [`$${leaveType}.entitlement`, { $ifNull: [`$${leaveType}.carriedOver`, 0] }] },
+      ],
+    };
+  }
+  const update = delta < 0
+    ? [{ $set: { [`${leaveType}.taken`]: { $max: [0, { $add: [`$${leaveType}.taken`, delta] }] } } }]
+    : { $inc: { [`${leaveType}.taken`]: delta } };
+  return LeaveBalance.findOneAndUpdate(filter, update, { new: true });
+};
+
+// Updates a request only if it is still in the given state; returns null otherwise.
+// `from` is a status string, or { status, stage } to also require the approval step.
+exports.transitionRequest = async (id, from, update) => {
+  const state = typeof from === 'string' ? { status: from } : from;
+  return LeaveRequest.findOneAndUpdate({ _id: id, ...state }, update, {
+    new: true,
+    runValidators: true,
+  }).populate(REQUEST_POPULATE);
+};
+
+// An admin setting an entitlement by hand. Marked as an override so policy/category
+// changes don't undo it.
+exports.setEntitlement = async (userId, year, leaveType, entitlement) => {
   return LeaveBalance.findOneAndUpdate(
     { user: userId, year },
-    { $inc: { [`${leaveType}.taken`]: delta } },
+    { $set: { [`${leaveType}.entitlement`]: entitlement, [`${leaveType}.override`]: true } },
+    { new: true, upsert: true }
+  );
+};
+
+// Drop an admin override so the type goes back to the policy/category value.
+exports.clearOverride = async (userId, year, leaveType) => {
+  await LeaveBalance.updateOne({ user: userId, year }, { $set: { [`${leaveType}.override`]: false } });
+  return exports.getOrCreateBalance(userId, year);
+};
+
+exports.setUserCategory = async (userId, category) => {
+  return User.findByIdAndUpdate(
+    userId,
+    { $set: { leaveCategory: category } },
+    { new: true, runValidators: true }
+  ).select('name email Department role leaveCategory');
+};
+
+/**
+ * Working days the user has asked for but not yet had approved or rejected, for one
+ * leave type, in requests starting in `year`. Counted against the balance so several
+ * pending requests can't add up to more than the entitlement.
+ */
+exports.pendingDays = async (userId, year, leaveType, excludeRequestId = null) => {
+  const match = {
+    user: userId,
+    leaveType,
+    status: LeaveStatus.PENDING,
+    startDate: { $gte: new Date(year, 0, 1), $lt: new Date(year + 1, 0, 1) },
+  };
+  if (excludeRequestId) match._id = { $ne: excludeRequestId };
+  const requests = await LeaveRequest.find(match).select('daysRequested').lean();
+  return requests.reduce((sum, r) => sum + (r.daysRequested || 0), 0);
+};
+
+// "Accrued days from previous leave year" — entered by HR, added on top of the entitlement.
+exports.setCarriedOver = async (userId, year, leaveType, days) => {
+  await exports.getOrCreateBalance(userId, year);
+  return LeaveBalance.findOneAndUpdate(
+    { user: userId, year },
+    { $set: { [`${leaveType}.carriedOver`]: days } },
     { new: true }
   );
 };
 
-exports.setEntitlement = async (userId, year, leaveType, entitlement) => {
-  return LeaveBalance.findOneAndUpdate(
-    { user: userId, year },
-    { $set: { [`${leaveType}.entitlement`]: entitlement } },
-    { new: true, upsert: true }
-  );
+// Employee details printed on form LF 01
+exports.setEmployeeDetails = async (userId, fields) => {
+  return User.findByIdAndUpdate(userId, { $set: fields }, { new: true, runValidators: true })
+    .select('name email Department role leaveCategory employeeId joiningDate position');
+};
+
+exports.getEmployee = async (userId) => {
+  return User.findById(userId)
+    .select('name email Department role leaveCategory employeeId joiningDate position createdAt')
+    .lean();
+};
+
+// Everyone an employee can pick as supervisor or reliever (names only)
+exports.listColleagues = async (excludeUserId) => {
+  return User.find({ _id: { $ne: excludeUserId }, role: { $ne: 'Visitor' } })
+    .select('name Department position role')
+    .sort({ name: 1 })
+    .lean();
+};
+
+exports.userExists = async (userId) => Boolean(await User.exists({ _id: userId }));
+
+// Head of the department called `departmentName` (users.Department), or null
+exports.departmentHeadOf = async (departmentName) => {
+  if (!departmentName) return null;
+  const dept = await Department.findOne({ name: departmentName }).select('headOfDepartment').lean();
+  return dept?.headOfDepartment?.user || null;
+};
+
+// Users whose home department is headed by `userId`
+exports.membersOfDepartmentsHeadedBy = async (userId) => {
+  const depts = await Department.find({ 'headOfDepartment.user': userId }).select('name').lean();
+  if (!depts.length) return [];
+  const users = await User.find({ Department: { $in: depts.map((d) => d.name) } }).select('_id').lean();
+  return users.map((u) => u._id);
 };

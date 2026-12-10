@@ -1,4 +1,5 @@
 const {Schema, model}=require('mongoose')
+const { LEAVE_CATEGORIES } = require('../constants/leave.constants')
 
 
 const UserSchema = new Schema({
@@ -17,6 +18,13 @@ const UserSchema = new Schema({
       default: false
     },
   WorkStatus:{type:String,enum:["On-Site","On-Leave","Remote"],default:"On-Site"},
+  // Staff grade for leave (MANAGER | ASSISTANT_MANAGER | SENIOR | JUNIOR). Decides annual leave.
+  // Unset until HR assigns it; annual leave can't be requested without it.
+  leaveCategory:{type:String,enum:[...LEAVE_CATEGORIES,null],default:null},
+  // Shown on the leave application form (LF 01); set by HR/admin
+  employeeId:{type:String,trim:true,default:''},
+  joiningDate:{type:Date,default:null},
+  position:{type:String,trim:true,default:''},
   NotificationToken:{type:String},
   // Hidden from queries: a leaked reset token lets anyone set this user's password
   resetToken:{ type: String, select: false },

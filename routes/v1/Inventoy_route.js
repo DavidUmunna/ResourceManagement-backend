@@ -108,32 +108,44 @@ router.post('/', auth, async (req, res) => {
 
 router.put("/:id",auth,async(req,res)=>{
     try{
-        const { quantity } = req.body;
-        const item = await InventoryItem.findById(req.params.id);
-        
-        if (!item) return res.status(404).json({ error: 'Item not found' });
-    
-        const action = quantity > 0 ? 'Added' : 'Removed';
-        const absQuantity = Math.abs(quantity);
-    
-        // Update quantity
-        item.quantity += quantity;
-        if (item.quantity < 0) item.quantity = 0;
-        item.lastUpdated = Date.now();
-        await item.save();
-    
-        // Log activity
-        await Activity.create({
-          action,
-          itemId: item._id,
-          itemName: item.name,
-          quantity: absQuantity,
-          category:item.category,
-          user: req.user._id,
-          userName: req.user.name
-        });
-    
-        res.json({ data: item });
+        // `quantity` is a signed change (+N / -N), not the new total.
+        const raw = req.body?.quantity;
+        const change = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+        if (!Number.isInteger(change) || change === 0) {
+            return res.status(400).json({ error: 'quantity must be a non-zero whole number' });
+        }
+
+        // One atomic update, so concurrent requests (e.g. a typed edit and a
+        // "+" click sent together) can't overwrite each other. Stock never
+        // goes below 0. We get the old document back to work out how much
+        // actually changed.
+        const before = await InventoryItem.findOneAndUpdate(
+            { _id: req.params.id },
+            [{ $set: {
+                quantity: { $max: [0, { $add: ['$quantity', change] }] },
+                updatedAt: '$$NOW',
+            } }],
+            { new: false, lean: true }
+        );
+        if (!before) return res.status(404).json({ error: 'Item not found' });
+
+        const after = Math.max(0, before.quantity + change);
+        const applied = after - before.quantity;
+
+        // Log what actually happened (e.g. removing 10 from 3 logs 3).
+        if (applied !== 0) {
+            await Activity.create({
+              action: applied > 0 ? 'Added' : 'Removed',
+              itemId: before._id,
+              itemName: before.name,
+              quantity: Math.abs(applied),
+              category: before.category,
+              user: req.user.userId,
+              userName: req.user.name
+            });
+        }
+
+        res.json({ data: { ...before, quantity: after } });
     }catch(error){
         console.error("error originated from update quantity:",error)
         res.status(500).json({message:"server error"})

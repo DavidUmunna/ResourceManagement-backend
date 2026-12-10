@@ -1,11 +1,21 @@
 const LeaveType = {
   ANNUAL: 'Annual',
-  SICK: 'Sick',
+  CASUAL: 'Casual',
   MATERNITY: 'Maternity',
-  PATERNITY: 'Paternity',
-  EMERGENCY: 'Emergency',
+  EXAM: 'Exam',
+  COMPASSIONATE: 'Compassionate',
   UNPAID: 'Unpaid',
 };
+
+// Every leave type a new request can use, in display order.
+const LEAVE_TYPES = Object.values(LeaveType);
+
+// Retired types. Old requests may still carry them, so the request model accepts them,
+// but new requests can't use them. 'Emergency' was renamed to 'Casual'; the migration
+// script (migrationScripts/applyStaffLeavePolicy.js) moves old records across.
+// 'Paternity' and 'Sick' were dropped because they aren't on HR's staff sheet; they have no
+// allowance any more.
+const LEGACY_LEAVE_TYPES = ['Emergency', 'Paternity', 'Sick'];
 
 const LeaveStatus = {
   PENDING: 'Pending',
@@ -17,14 +27,92 @@ const LeaveStatus = {
 // Roles that can approve/reject and manage leave entitlements
 const ADMIN_ROLES = ['admin', 'global_admin'];
 
-// Default annual entitlement (working days) per leave type
-const DEFAULT_ENTITLEMENTS = {
-  Annual: 21,
-  Sick: 10,
-  Maternity: 90,
-  Paternity: 5,
-  Emergency: 3,
-  Unpaid: 0,
+// Staff grade. Decides the annual leave entitlement. Stored on users.leaveCategory.
+const LeaveCategory = {
+  MANAGER: 'MANAGER',
+  ASSISTANT_MANAGER: 'ASSISTANT_MANAGER',
+  SENIOR: 'SENIOR',
+  JUNIOR: 'JUNIOR',
+};
+const LEAVE_CATEGORIES = Object.values(LeaveCategory);
+const CATEGORY_LABELS = {
+  MANAGER: 'Manager',
+  ASSISTANT_MANAGER: 'Assistant Manager',
+  SENIOR: 'Senior',
+  JUNIOR: 'Junior',
 };
 
-module.exports = { LeaveType, LeaveStatus, ADMIN_ROLES, DEFAULT_ENTITLEMENTS };
+// All entitlements are in WORKING days (Mon–Fri), because that is how requests are counted.
+// 1 week = 5 working days.
+const WORKING_DAYS_PER_WEEK = 5;
+const weeks = (n) => n * WORKING_DAYS_PER_WEEK;
+
+// Source: "Staff list for leave management" sheet (HR).
+//   Annual: Manager & Ass. Mgr 4 weeks, Senior 3 weeks, Junior 2 weeks
+//   Casual 3 days, Exam 1 week, Compassionate 1 week, Maternity 12 weeks — same for every category
+// Unpaid is not on the sheet but is kept (it has no allowance to check).
+// (Sick and Paternity were not on the sheet either and have been removed.)
+const DEFAULT_ANNUAL_BY_CATEGORY = {
+  MANAGER: weeks(4),
+  ASSISTANT_MANAGER: weeks(4),
+  SENIOR: weeks(3),
+  JUNIOR: weeks(2),
+};
+
+// Leave types whose entitlement is the same for everyone (everything except Annual)
+const DEFAULT_FLAT_ENTITLEMENTS = {
+  Casual: 3,
+  Maternity: weeks(12),
+  Exam: weeks(1),
+  Compassionate: weeks(1),
+  Unpaid: 0, // not limited; never checked
+};
+
+// ── Approval chain (paper form LF 01) ────────────────────────────────────────
+// Supervisor (chosen by the employee) -> Head of Department -> Managing Director -> HR.
+// Days come off the balance when HR confirms.
+const ApprovalStage = {
+  SUPERVISOR: 'SUPERVISOR',
+  HOD: 'HOD',
+  MD: 'MD',
+  HR: 'HR',
+};
+const APPROVAL_STAGES = Object.values(ApprovalStage); // in order
+const STAGE_LABELS = {
+  SUPERVISOR: 'Supervisor',
+  HOD: 'Head of Department',
+  MD: 'Managing Director',
+  HR: 'Human Resources',
+};
+const ApprovalDecision = { APPROVED: 'Approved', DISAPPROVED: 'Disapproved', SKIPPED: 'Skipped' };
+
+// Roles that sign the role-based steps. ADMIN_ROLES may act at any step "on behalf".
+const MD_ROLES = ['Director'];
+const HR_ROLES = ['human_resources'];
+
+// "Applications for planned leave should be submitted ... at least 2 weeks before leave start date."
+// Shorter notice is allowed but flagged to approvers.
+const NOTICE_DAYS = 14;
+const NOTICE_LEAVE_TYPES = ['Annual', 'Exam'];
+
+module.exports = {
+  ApprovalStage,
+  APPROVAL_STAGES,
+  STAGE_LABELS,
+  ApprovalDecision,
+  MD_ROLES,
+  HR_ROLES,
+  NOTICE_DAYS,
+  NOTICE_LEAVE_TYPES,
+  LeaveType,
+  LEAVE_TYPES,
+  LEGACY_LEAVE_TYPES,
+  LeaveStatus,
+  ADMIN_ROLES,
+  LeaveCategory,
+  LEAVE_CATEGORIES,
+  CATEGORY_LABELS,
+  WORKING_DAYS_PER_WEEK,
+  DEFAULT_ANNUAL_BY_CATEGORY,
+  DEFAULT_FLAT_ENTITLEMENTS,
+};

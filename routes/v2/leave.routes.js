@@ -11,7 +11,8 @@ router.get('/requests', auth, leaveController.getRequests);
 router.get('/requests/export', auth, leaveController.exportRequests);
 router.get('/requests/:id', auth, leaveController.getRequestById);
 
-// Admin / global_admin only — approval and rejection
+// Sign / disapprove the request's current step (Supervisor -> HOD -> MD -> HR).
+// The service checks the caller is that step's approver (or an admin acting on behalf).
 router.put('/requests/:id/approve', auth, leaveController.approveRequest);
 router.put('/requests/:id/reject', auth, leaveController.rejectRequest);
 router.put('/requests/:id/cancel', auth, leaveController.cancelRequest); // Employee can cancel (only while Pending)
@@ -31,5 +32,15 @@ router.put('/policy', auth, leaveController.updatePolicy);
 router.get('/balance', auth, leaveController.getBalance);
 router.get('/balance/:userId', auth, leaveController.getBalance);
 router.put('/balance/:userId', auth, leaveController.updateEntitlement);
+
+// ── Staff category (Manager / Assistant Manager / Senior / Junior) ──────────
+// Admin only; decides the user's annual leave entitlement
+router.put('/category/:userId', auth, leaveController.setCategory);
+
+// ── Form LF 01 ───────────────────────────────────────────────────────────────
+// Names for the supervisor / reliever pickers
+router.get('/colleagues', auth, leaveController.listColleagues);
+// Admin or HR: staff ID, date of joining, position
+router.put('/employee/:userId', auth, leaveController.updateEmployeeDetails);
 
 module.exports = router;

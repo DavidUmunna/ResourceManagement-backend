@@ -24,7 +24,8 @@ describe('computeRevenue', () => {
       { _id: 's3', skip_id: 'S3', projectId: 'p2', DateMobilized: new Date(now - 5 * DAY), DemobilizationOfFilledSkips: null },
     ]);
 
-    const res = await computeRevenue({});
+    // Pin the open interval's upper bound so execution time cannot add a sixth day.
+    const res = await computeRevenue({ to: new Date(now).toISOString() });
     const p1 = res.projects.find((p) => p.projectId === 'p1');
     const p2 = res.projects.find((p) => p.projectId === 'p2');
 
