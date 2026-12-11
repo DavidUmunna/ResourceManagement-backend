@@ -1,5 +1,5 @@
 const BaseValidator = require('./BaseValidator');
-const { LEAVE_TYPES } = require('../../constants/leave.constants');
+const { LEAVE_TYPES, MAX_ALLOWANCE_AMOUNT } = require('../../constants/leave.constants');
 
 // Retired types (e.g. 'Emergency', now 'Casual') are deliberately not accepted for new requests.
 const VALID_LEAVE_TYPES = LEAVE_TYPES;
@@ -27,9 +27,10 @@ class LeaveValidator extends BaseValidator {
       if (reasonMaxErr) errors.push(reasonMaxErr);
     }
 
-    // Form LF 01: supervisor (first approver), optional reliever, address while away, declaration
+    // Form LF 01: optional supervisor (first approver; none = straight to the head of department),
+    // optional reliever, address while away, declaration
     const isId = (v) => typeof v === 'string' && /^[a-f\d]{24}$/i.test(v);
-    if (!data.supervisor) errors.push('Supervisor is required');
+    if (!data.supervisor) { /* no supervisor named */ }
     else if (!isId(data.supervisor)) errors.push('Supervisor is not valid');
     else if (data.applicantId && data.supervisor === String(data.applicantId)) {
       errors.push('You cannot be your own supervisor');
@@ -118,6 +119,31 @@ class LeaveValidator extends BaseValidator {
     }
     if (!errors.length && !Object.keys(fields).length) errors.push('Nothing to update');
     return { isValid: errors.length === 0, errors, fields };
+  }
+
+  // HR's "Leave Allowance Due". null clears an amount that hasn't been paid yet.
+  validateAllowanceAmount(data) {
+    const { amount } = data || {};
+    if (amount === null) return { isValid: true, errors: [], amount: null };
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+      return { isValid: false, errors: ['Allowance amount must be a number greater than 0'] };
+    }
+    if (amount > MAX_ALLOWANCE_AMOUNT) {
+      return { isValid: false, errors: [`Allowance amount can't be more than ${MAX_ALLOWANCE_AMOUNT.toLocaleString('en-NG')}`] };
+    }
+    if (Math.round(amount * 100) !== amount * 100) {
+      return { isValid: false, errors: ['Allowance amount can have at most 2 decimal places (kobo)'] };
+    }
+    return { isValid: true, errors: [], amount };
+  }
+
+  // Finance's payment reference (voucher / transfer number); optional
+  validatePaymentReference(data) {
+    const { reference = '' } = data || {};
+    if (typeof reference !== 'string' || reference.trim().length > 100) {
+      return { isValid: false, errors: ['Payment reference must be text of at most 100 characters'] };
+    }
+    return { isValid: true, errors: [], reference: reference.trim() };
   }
 }
 

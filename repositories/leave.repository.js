@@ -9,6 +9,8 @@ const {
   LeaveStatus,
   DEFAULT_ANNUAL_BY_CATEGORY,
   DEFAULT_FLAT_ENTITLEMENTS,
+  SUPERVISOR_ROLES,
+  SUPERVISOR_LEVELS,
 } = require('../constants/leave.constants');
 
 const PERSON = 'name email Department position';
@@ -30,14 +32,18 @@ exports.getRequestById = async (id) => {
   return LeaveRequest.findById(id).populate(REQUEST_POPULATE);
 };
 
-exports.getAllRequests = async (filter = {}, { skip, limit } = {}) => {
-  const q = LeaveRequest.find(filter).sort({ createdAt: -1 }).populate(REQUEST_POPULATE);
+exports.getAllRequests = async (filter = {}, { skip, limit, sort = { createdAt: -1 } } = {}) => {
+  const q = LeaveRequest.find(filter).sort(sort).populate(REQUEST_POPULATE);
   if (skip)  q.skip(skip);
   if (limit) q.limit(limit);
   return q;
 };
 
 exports.countRequests = async (filter = {}) => LeaveRequest.countDocuments(filter);
+
+exports.findRequest = async (filter) => LeaveRequest.findOne(filter).lean();
+
+exports.findRequests = async (filter, select) => LeaveRequest.find(filter).select(select).lean();
 
 exports.updateRequest = async (id, update) => {
   return LeaveRequest.findByIdAndUpdate(id, update, { new: true, runValidators: true }).populate(
@@ -233,15 +239,22 @@ exports.getEmployee = async (userId) => {
     .lean();
 };
 
-// Everyone an employee can pick as supervisor or reliever (names only)
+// Managers, supervisors and admins: the people who can be picked as someone's supervisor
+const SUPERVISOR_FILTER = { $or: [{ role: { $in: SUPERVISOR_ROLES } }, { level: { $in: SUPERVISOR_LEVELS } }] };
+const canSupervise = (u) => SUPERVISOR_ROLES.includes(u.role) || SUPERVISOR_LEVELS.includes(u.level);
+
+// Everyone except the caller and visitors; canSupervise marks who can be the supervisor
 exports.listColleagues = async (excludeUserId) => {
-  return User.find({ _id: { $ne: excludeUserId }, role: { $ne: 'Visitor' } })
-    .select('name Department position role')
+  const people = await User.find({ _id: { $ne: excludeUserId }, role: { $ne: 'Visitor' } })
+    .select('name Department position role level')
     .sort({ name: 1 })
     .lean();
+  return people.map(({ level, ...p }) => ({ ...p, canSupervise: canSupervise({ ...p, level }) }));
 };
 
 exports.userExists = async (userId) => Boolean(await User.exists({ _id: userId }));
+
+exports.canBeSupervisor = async (userId) => Boolean(await User.exists({ _id: userId, ...SUPERVISOR_FILTER }));
 
 // Head of the department called `departmentName` (users.Department), or null
 exports.departmentHeadOf = async (departmentName) => {
@@ -256,4 +269,26 @@ exports.membersOfDepartmentsHeadedBy = async (userId) => {
   if (!depts.length) return [];
   const users = await User.find({ Department: { $in: depts.map((d) => d.name) } }).select('_id').lean();
   return users.map((u) => u._id);
+};
+
+// Names of the heads of the given departments: { [departmentName]: 'Head Name' }
+exports.departmentHeadNames = async (departmentNames) => {
+  const names = [...new Set(departmentNames.filter(Boolean))];
+  if (!names.length) return {};
+  const depts = await Department.find({ name: { $in: names }, 'headOfDepartment.user': { $ne: null } })
+    .select('name headOfDepartment')
+    .populate('headOfDepartment.user', 'name')
+    .lean();
+  const out = {};
+  for (const d of depts) {
+    const name = d.headOfDepartment?.user?.name || d.headOfDepartment?.name;
+    if (name) out[d.name] = name;
+  }
+  return out;
+};
+
+// Names of everyone holding one of `roles`, sorted
+exports.namesWithRoles = async (roles) => {
+  const people = await User.find({ role: { $in: roles } }).select('name').sort({ name: 1 }).lean();
+  return people.map((p) => p.name).filter(Boolean);
 };

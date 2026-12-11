@@ -17,7 +17,15 @@ const ERROR_MAP = {
   CANNOT_CANCEL: [400, 'Only pending requests can be cancelled'],
   OWN_REQUEST: [403, 'You cannot approve or disapprove your own leave request'],
   SUPERVISOR_NOT_FOUND: [400, 'The supervisor you picked was not found'],
+  SUPERVISOR_NOT_ELIGIBLE: [400, 'Your supervisor must be a manager, a supervisor or an admin'],
   RELIEVER_NOT_FOUND: [400, 'The reliever you picked was not found'],
+  OWN_ALLOWANCE: [403, "You can't enter or pay your own leave allowance"],
+  ALLOWANCE_NOT_ANNUAL: [400, 'Leave allowance is only paid with Annual leave'],
+  ALLOWANCE_NOT_APPROVED: [400, 'Leave allowance can only be handled once the leave is fully approved'],
+  ALLOWANCE_ALREADY_GIVEN: [409, "This employee's leave allowance for the year is already on another leave"],
+  ALLOWANCE_ALREADY_PAID: [409, 'This leave allowance has already been paid'],
+  ALLOWANCE_NOT_SET: [400, 'HR has not entered the leave allowance due yet'],
+  ALLOWANCE_CHANGED: [409, 'The leave allowance changed while you were working on it. Refresh and try again'],
 };
 
 function handleError(res, error, context) {
@@ -38,7 +46,7 @@ exports.createRequest = async (req, res) => {
       return res.status(400).json({ success: false, errors: validation.errors });
     }
     const result = await leaveService.createRequest(req.user.userId, req.body);
-    return res.status(201).json({ success: true, data: result.data });
+    return res.status(201).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'createRequest');
   }
@@ -47,7 +55,7 @@ exports.createRequest = async (req, res) => {
 exports.getRequests = async (req, res) => {
   try {
     const result = await leaveService.getRequests(req.user, req.query);
-    return res.status(200).json({ success: true, data: result.data });
+    return res.status(200).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'getRequests');
   }
@@ -56,7 +64,7 @@ exports.getRequests = async (req, res) => {
 exports.getRequestById = async (req, res) => {
   try {
     const result = await leaveService.getRequestById(req.user, req.params.id);
-    return res.status(200).json({ success: true, data: result.data });
+    return res.status(200).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'getRequestById');
   }
@@ -69,7 +77,7 @@ exports.approveRequest = async (req, res) => {
       req.params.id,
       req.body.adminComment
     );
-    return res.status(200).json({ success: true, data: result.data });
+    return res.status(200).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'approveRequest');
   }
@@ -82,7 +90,7 @@ exports.rejectRequest = async (req, res) => {
       req.params.id,
       req.body.adminComment
     );
-    return res.status(200).json({ success: true, data: result.data });
+    return res.status(200).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'rejectRequest');
   }
@@ -227,6 +235,41 @@ exports.updateEmployeeDetails = async (req, res) => {
   } catch (error) {
     if (error.name === 'CastError') return res.status(404).json({ success: false, message: 'User not found' });
     return handleError(res, error, 'updateEmployeeDetails');
+  }
+};
+
+// ── Leave allowance (Finance section of LF 01) ───────────────────────────────
+exports.setAllowanceDue = async (req, res) => {
+  try {
+    const validation = validator.validateAllowanceAmount(req.body);
+    if (!validation.isValid) return res.status(400).json({ success: false, errors: validation.errors });
+    const result = await leaveService.setAllowanceDue(req.user, req.params.id, validation.amount);
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (error) {
+    if (error.name === 'CastError') return res.status(404).json({ success: false, message: 'Leave request not found' });
+    return handleError(res, error, 'setAllowanceDue');
+  }
+};
+
+exports.markAllowancePaid = async (req, res) => {
+  try {
+    const validation = validator.validatePaymentReference(req.body);
+    if (!validation.isValid) return res.status(400).json({ success: false, errors: validation.errors });
+    const result = await leaveService.markAllowancePaid(req.user, req.params.id, validation.reference);
+    return res.status(200).json({ success: true, data: result.data });
+  } catch (error) {
+    if (error.name === 'CastError') return res.status(404).json({ success: false, message: 'Leave request not found' });
+    return handleError(res, error, 'markAllowancePaid');
+  }
+};
+
+exports.listAllowances = async (req, res) => {
+  try {
+    const result = await leaveService.listAllowances(req.user, req.query);
+    const { data, ...pageInfo } = result;
+    return res.status(200).json({ success: true, data, ...pageInfo });
+  } catch (error) {
+    return handleError(res, error, 'listAllowances');
   }
 };
 

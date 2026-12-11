@@ -105,6 +105,58 @@ describe('password hashes are never returned', () => {
   });
 });
 
+describe('user level (set by hand on the Users page)', () => {
+  const update = (body, as = admin) =>
+    request(app()).put(`/api/users/${staff._id}/updateuser`).set('Cookie', login(as)).send(body);
+
+  it('starts empty for everyone', async () => {
+    expect((await User.findById(staff._id).lean()).level).toBeNull();
+    expect((await User.findById(admin._id).lean()).level).toBeNull();
+  });
+
+  it('can be set, changed and cleared', async () => {
+    const set = await update({ level: 'SENIOR_MANAGER' });
+    expect(set.status).toBe(200);
+    expect(set.body.data.level).toBe('SENIOR_MANAGER');
+
+    await update({ level: 'JUNIOR_STAFF' });
+    expect((await User.findById(staff._id).lean()).level).toBe('JUNIOR_STAFF');
+
+    await update({ level: '' });
+    expect((await User.findById(staff._id).lean()).level).toBeNull();
+    await update({ level: 'MANAGER' });
+    await update({ level: null });
+    expect((await User.findById(staff._id).lean()).level).toBeNull();
+  });
+
+  it('is left alone when other details are edited', async () => {
+    await update({ level: 'ASSISTANT_MANAGER' });
+    await update({ name: 'Renamed Staff' });
+    expect((await User.findById(staff._id).lean()).level).toBe('ASSISTANT_MANAGER');
+  });
+
+  it('refuses an unknown level and changes nothing', async () => {
+    await update({ level: 'SENIOR_STAFF' });
+    const res = await update({ level: 'CEO', name: 'Should Not Save' });
+    expect(res.status).toBe(400);
+    const saved = await User.findById(staff._id).lean();
+    expect(saved.level).toBe('SENIOR_STAFF');
+    expect(saved.name).not.toBe('Should Not Save');
+  });
+
+  it('only user admins can set it', async () => {
+    expect((await update({ level: 'MANAGER' }, staff)).status).toBe(403);
+    expect((await User.findById(staff._id).lean()).level).toBeNull();
+  });
+
+  it('is sent with the user list', async () => {
+    await update({ level: 'SENIOR_STAFF' });
+    const res = await request(app()).get('/api/users').set('Cookie', login(admin));
+    const rows = res.body.data?.data || res.body.data || res.body.users || [];
+    expect(JSON.stringify(rows)).toContain('SENIOR_STAFF');
+  });
+});
+
 describe('GET /api/users', () => {
   it('needs a login', async () => {
     expect((await request(app()).get('/api/users')).status).toBe(401);

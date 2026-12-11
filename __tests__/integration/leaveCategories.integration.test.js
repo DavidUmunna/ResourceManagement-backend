@@ -106,7 +106,7 @@ const ask = async (user, leaveType, days, opts) =>
     leaveType,
     ...workingDays(days, opts),
     reason: 'Family matters to attend to',
-    ...formFields(await makeUser(null, { name: `Supervisor of ${user.name}` })),
+    ...formFields(await makeUser(null, { name: `Supervisor of ${user.name}`, role: 'PVT_manager' })),
   });
 
 // An admin signs each step on behalf of its approver until the request reaches HR
@@ -466,7 +466,7 @@ describe('approving and cancelling keep the balance right', () => {
 describe('leave API', () => {
   let supervisor;
   beforeEach(async () => {
-    supervisor = await makeUser(null, { name: 'Line Supervisor' });
+    supervisor = await makeUser(null, { name: 'Line Supervisor', role: 'PVT_manager' });
   });
 
   const futureBody = (leaveType, days = 2) => {
@@ -748,10 +748,10 @@ describe('approval chain (form LF 01)', () => {
 
   // An applicant in PVT, with a head of department, a Director and an HR officer on staff
   async function office({ supervisorIsHead = false } = {}) {
-    const head = await makeUser(null, { name: 'Head of PVT', Department: 'PVT' });
+    const head = await makeUser(null, { name: 'Head of PVT', Department: 'PVT', role: 'PVT_manager' });
     await Department.create({ name: 'PVT', headOfDepartment: { user: head._id } });
     const applicant = await makeUser('JUNIOR', { name: 'Applicant', Department: 'PVT' });
-    const supervisor = supervisorIsHead ? head : await makeUser(null, { name: 'Supervisor', Department: 'PVT' });
+    const supervisor = supervisorIsHead ? head : await makeUser(null, { name: 'Supervisor', Department: 'PVT', role: 'PVT_manager' });
     const director = await makeUser(null, { name: 'The MD', role: 'Director' });
     const hr = await makeUser(null, { name: 'HR Officer', role: 'human_resources' });
     const bystander = await makeUser(null, { name: 'Someone Else' });
@@ -832,7 +832,7 @@ describe('approval chain (form LF 01)', () => {
 
   it('nobody approves their own request, not even an admin', async () => {
     const admin = await makeUser('JUNIOR', { role: 'admin' });
-    const supervisor = await makeUser(null);
+    const supervisor = await makeUser(null, { role: 'PVT_manager' });
     const { data: req } = await apply(admin, supervisor);
 
     const err = await failureOf(leaveService.approveRequest(as(admin), req._id));
@@ -855,6 +855,8 @@ describe('approval chain (form LF 01)', () => {
 
   it('skips the MD step when a Director already signed as supervisor', async () => {
     const { head, applicant, director } = await office();
+    // A Director can only be picked as supervisor once their level makes them a manager
+    await User.updateOne({ _id: director._id }, { $set: { level: 'SENIOR_MANAGER' } });
     const { data: req } = await apply(applicant, director);
 
     await leaveService.approveRequest(as(director), req._id);
@@ -866,7 +868,7 @@ describe('approval chain (form LF 01)', () => {
 
   it("with no head of department set, an admin signs that step on the head's behalf", async () => {
     const applicant = await makeUser('JUNIOR', { Department: 'accounts_dep' });
-    const supervisor = await makeUser(null);
+    const supervisor = await makeUser(null, { role: 'PVT_manager' });
     const admin = await makeUser(null, { role: 'admin', name: 'Admin' });
     const { data: req } = await apply(applicant, supervisor);
     await leaveService.approveRequest(as(supervisor), req._id);
@@ -932,7 +934,7 @@ describe('approval chain (form LF 01)', () => {
   it("an admin's own request is never in their own \"to approve\" list", async () => {
     for (const role of ['admin', 'global_admin']) {
       const admin = await makeUser('JUNIOR', { role });
-      const supervisor = await makeUser(null);
+      const supervisor = await makeUser(null, { role: 'PVT_manager' });
       const other = await makeUser('JUNIOR');
       const { data: mine } = await apply(admin, supervisor);
       const { data: theirs } = await apply(other, supervisor, 2, workingDays(2, { offsetWeeks: 2 }));
@@ -975,7 +977,7 @@ describe('approval chain (form LF 01)', () => {
 
   it('planned leave with under two weeks notice is flagged, not blocked; casual leave is not flagged', async () => {
     const applicant = await makeUser('JUNIOR');
-    const supervisor = await makeUser(null);
+    const supervisor = await makeUser(null, { role: 'PVT_manager' });
     const soon = new Date();
     soon.setDate(soon.getDate() + 3);
     while (soon.getDay() === 0 || soon.getDay() === 6) soon.setDate(soon.getDate() + 1);
@@ -1079,7 +1081,7 @@ describe('LF 01 API', () => {
 
   it('GET /requests?scope=awaiting returns what the caller can sign', async () => {
     const applicant = await makeUser('JUNIOR');
-    const supervisor = await makeUser(null);
+    const supervisor = await makeUser(null, { role: 'PVT_manager' });
     await ask(applicant, 'Annual', 2); // a different supervisor
     await leaveService.createRequest(String(applicant._id), {
       leaveType: 'Annual', ...workingDays(2, { offsetWeeks: 3 }), reason: 'Family matters to attend to',
@@ -1091,5 +1093,528 @@ describe('LF 01 API', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1);
+  });
+});
+
+// ── Leave allowance: Finance section of LF 01 ───────────────────────────────
+// HR enters "Leave Allowance Due" (once a year, on an approved Annual leave);
+// Finance (Accountant / Financial_manager) records "Leave Allowance Paid".
+describe('leave allowance (Finance section)', () => {
+  const api = request; // supertest
+  let hr;
+  let accountant;
+  const as = (user) => { mockCurrentUser = { userId: String(user._id), role: user.role }; };
+  const setDue = (id, body) => api(app).put(`/api/v2/leave/requests/${id}/allowance`).send(body);
+  const pay = (id, body = {}) => api(app).put(`/api/v2/leave/requests/${id}/allowance/paid`).send(body);
+
+  beforeEach(async () => {
+    hr = await makeUser(null, { role: 'human_resources', name: 'Hauwa HR' });
+    accountant = await makeUser(null, { role: 'Accountant', name: 'Ade Accounts' });
+  });
+
+  async function approvedAnnual(user, days = 3, opts) {
+    const { data } = await ask(user, 'Annual', days, opts);
+    await approveFully(data._id);
+    return data;
+  }
+
+  it('HR enters the amount due, Finance marks it paid, and both lists show it', async () => {
+    const staff = await makeUser('JUNIOR', { name: 'Bola Staff' });
+    const req = await approvedAnnual(staff);
+
+    as(hr);
+    const due = await setDue(req._id, { amount: 150000 });
+    expect(due.status).toBe(200);
+    expect(due.body.data.allowance).toMatchObject({ amount: 150000, setByName: 'Hauwa HR', paidAt: null });
+
+    as(accountant);
+    const dueList = await api(app).get('/api/v2/leave/allowances?status=due');
+    expect(dueList.body.data.map((r) => String(r._id))).toEqual([String(req._id)]);
+
+    const paid = await pay(req._id, { reference: ' PV-2027-014 ' });
+    expect(paid.status).toBe(200);
+    expect(paid.body.data.allowance).toMatchObject({
+      amount: 150000, paidByName: 'Ade Accounts', reference: 'PV-2027-014', paidOnBehalf: false,
+    });
+    expect(paid.body.data.allowance.paidAt).toBeTruthy();
+
+    expect((await api(app).get('/api/v2/leave/allowances?status=due')).body.data).toHaveLength(0);
+    expect((await api(app).get('/api/v2/leave/allowances?status=paid')).body.data).toHaveLength(1);
+  });
+
+  it('is paid once a year: a second Annual leave in the same year is refused, next year is fine', async () => {
+    const staff = await makeUser('MANAGER');
+    const first = await approvedAnnual(staff, 3);
+    const second = await approvedAnnual(staff, 3, { offsetWeeks: 4 });
+    const nextYear = await approvedAnnual(staff, 3, { offsetWeeks: 53 });
+    expect(new Date(nextYear.startDate).getFullYear()).toBe(YEAR + 1);
+
+    as(hr);
+    expect((await setDue(first._id, { amount: 100000 })).status).toBe(200);
+    const again = await setDue(second._id, { amount: 100000 });
+    expect(again.status).toBe(409);
+    expect(again.body.detail.requestId).toBe(String(first._id));
+    expect((await setDue(nextYear._id, { amount: 100000 })).status).toBe(200);
+  });
+
+  it('a paid allowance still counts for its year if the leave is cancelled; an unpaid one frees the year', async () => {
+    const paidStaff = await makeUser('MANAGER');
+    const paidLeave = await approvedAnnual(paidStaff, 3);
+    const paidLater = await approvedAnnual(paidStaff, 3, { offsetWeeks: 4 });
+    const unpaidStaff = await makeUser('MANAGER');
+    const unpaidLeave = await approvedAnnual(unpaidStaff, 3);
+    const unpaidLater = await approvedAnnual(unpaidStaff, 3, { offsetWeeks: 4 });
+
+    as(hr);
+    await setDue(paidLeave._id, { amount: 90000 });
+    await setDue(unpaidLeave._id, { amount: 90000 });
+    as(accountant);
+    await pay(paidLeave._id);
+    await leaveService.cancelRequest(ADMIN, paidLeave._id);
+    await leaveService.cancelRequest(ADMIN, unpaidLeave._id);
+
+    as(hr);
+    expect((await setDue(paidLater._id, { amount: 90000 })).status).toBe(409);
+    expect((await setDue(unpaidLater._id, { amount: 90000 })).status).toBe(200);
+
+    // The cancelled-but-paid one stays in Finance's paid history; the unpaid one leaves the due list
+    as(accountant);
+    const paidList = (await api(app).get('/api/v2/leave/allowances?status=paid')).body.data;
+    const dueList = (await api(app).get('/api/v2/leave/allowances?status=due')).body.data;
+    expect(paidList.map((r) => String(r._id))).toEqual([String(paidLeave._id)]);
+    expect(dueList.map((r) => String(r._id))).toEqual([String(unpaidLater._id)]);
+  });
+
+  it('only for fully approved Annual leave', async () => {
+    const staff = await makeUser('JUNIOR');
+    const casual = (await ask(staff, 'Casual', 1)).data;
+    await approveFully(casual._id);
+    const pending = (await ask(staff, 'Annual', 2, { offsetWeeks: 3 })).data;
+
+    as(hr);
+    expect((await setDue(casual._id, { amount: 1000 })).status).toBe(400);
+    expect((await setDue(pending._id, { amount: 1000 })).status).toBe(400);
+  });
+
+  it('only HR/admin enter the amount; only Finance/admin record payment', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+    const manager = await makeUser(null, { role: 'Financial_manager' });
+
+    as(staff);
+    expect((await setDue(req._id, { amount: 1000 })).status).toBe(403);
+    as(accountant);
+    expect((await setDue(req._id, { amount: 1000 })).status).toBe(403);
+    expect((await api(app).get('/api/v2/leave/allowances')).status).toBe(200);
+    as(staff);
+    expect((await api(app).get('/api/v2/leave/allowances')).status).toBe(403);
+
+    as(hr);
+    await setDue(req._id, { amount: 1000 });
+    expect((await pay(req._id)).status).toBe(403); // HR can't record their own payment
+
+    as(manager);
+    expect((await pay(req._id)).status).toBe(200);
+  });
+
+  it('nobody enters or pays their own allowance', async () => {
+    const hrStaff = await makeUser('SENIOR', { role: 'human_resources' });
+    const accStaff = await makeUser('SENIOR', { role: 'Accountant' });
+    const hrLeave = await approvedAnnual(hrStaff);
+    const accLeave = await approvedAnnual(accStaff);
+
+    as(hrStaff);
+    expect((await setDue(hrLeave._id, { amount: 5000 })).status).toBe(403);
+    as(hr);
+    await setDue(accLeave._id, { amount: 5000 });
+    as(accStaff);
+    expect((await pay(accLeave._id)).status).toBe(403);
+  });
+
+  it('refuses paying before HR enters the amount, paying twice, and changing a paid amount', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+
+    as(accountant);
+    expect((await pay(req._id)).status).toBe(400);
+    as(hr);
+    await setDue(req._id, { amount: 2000 });
+    as(accountant);
+    expect((await pay(req._id)).status).toBe(200);
+    expect((await pay(req._id)).status).toBe(409);
+    as(hr);
+    expect((await setDue(req._id, { amount: 3000 })).status).toBe(409);
+    expect((await setDue(req._id, { amount: null })).status).toBe(409);
+    expect((await LeaveRequest.findById(req._id)).allowance.amount).toBe(2000);
+  });
+
+  it('HR can correct or clear an amount until it is paid', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+
+    as(hr);
+    await setDue(req._id, { amount: 2000 });
+    expect((await setDue(req._id, { amount: 2500.5 })).body.data.allowance.amount).toBe(2500.5);
+    const cleared = await setDue(req._id, { amount: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body.data.allowance).toMatchObject({ amount: null, setByName: '' });
+
+    as(accountant);
+    expect((await pay(req._id)).status).toBe(400);
+  });
+
+  it('validates the amount and the payment reference', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+
+    as(hr);
+    for (const amount of [0, -5, '5000', 1.234, 100000001, undefined]) {
+      expect((await setDue(req._id, { amount })).status).toBe(400);
+    }
+    await setDue(req._id, { amount: 5000 });
+    as(accountant);
+    expect((await pay(req._id, { reference: 'x'.repeat(101) })).status).toBe(400);
+    expect((await pay(req._id, { reference: 42 })).status).toBe(400);
+    expect((await api(app).put('/api/v2/leave/requests/not-an-id/allowance/paid').send({})).status).toBe(404);
+  });
+
+  it('an admin can record payment on Finance\'s behalf, and it says so', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+    const admin = await makeUser(null, { role: 'admin', name: 'Sys Admin' });
+
+    as(hr);
+    await setDue(req._id, { amount: 5000 });
+    as(admin);
+    const res = await pay(req._id);
+    expect(res.body.data.allowance).toMatchObject({ paidByName: 'Sys Admin', paidOnBehalf: true });
+  });
+
+  it('Finance can open the form once an allowance is on it, not before', async () => {
+    const staff = await makeUser('JUNIOR');
+    const req = await approvedAnnual(staff);
+
+    as(accountant);
+    expect((await api(app).get(`/api/v2/leave/requests/${req._id}`)).status).toBe(403);
+    as(hr);
+    await setDue(req._id, { amount: 5000 });
+    as(accountant);
+    expect((await api(app).get(`/api/v2/leave/requests/${req._id}`)).status).toBe(200);
+  });
+});
+
+describe('leave allowance: HR to-do list', () => {
+  let hr;
+  const as = (user) => { mockCurrentUser = { userId: String(user._id), role: user.role }; };
+  const unset = () => request(app).get('/api/v2/leave/allowances?status=unset');
+
+  beforeEach(async () => {
+    hr = await makeUser(null, { role: 'human_resources' });
+  });
+
+  it('lists approved Annual leave still needing an amount, but not people already given this year\'s', async () => {
+    const waiting = await makeUser('JUNIOR', { name: 'Waiting Staff' });
+    const given = await makeUser('MANAGER', { name: 'Given Staff' });
+    const w = (await ask(waiting, 'Annual', 2)).data;
+    await approveFully(w._id);
+    const g1 = (await ask(given, 'Annual', 2)).data;
+    const g2 = (await ask(given, 'Annual', 2, { offsetWeeks: 4 })).data;
+    await approveFully(g1._id);
+    await approveFully(g2._id);
+    const pending = (await ask(waiting, 'Annual', 1, { offsetWeeks: 8 })).data; // not approved
+    const casual = (await ask(waiting, 'Casual', 1, { offsetWeeks: 10 })).data;
+    await approveFully(casual._id);
+
+    as(hr);
+    await request(app).put(`/api/v2/leave/requests/${g1._id}/allowance`).send({ amount: 5000 });
+    const res = await unset();
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((r) => r.user.name)).toEqual(['Waiting Staff']);
+    expect(res.body.data.map((r) => String(r._id))).not.toContain(String(pending._id));
+  });
+
+  it('is for HR and admins only, not Finance', async () => {
+    const acc = await makeUser(null, { role: 'Accountant' });
+    as(acc);
+    expect((await unset()).status).toBe(403);
+    as(hr);
+    expect((await unset()).status).toBe(200);
+  });
+});
+
+describe('who can be the supervisor', () => {
+  const pick = async (supervisor) => {
+    const applicant = await makeUser('JUNIOR');
+    return leaveService.createRequest(String(applicant._id), {
+      leaveType: 'Casual',
+      ...workingDays(1),
+      reason: 'Family matters to attend to',
+      ...formFields(supervisor),
+    });
+  };
+
+  it.each(['admin', 'global_admin', 'PVT_manager', 'Waste Management Manager', 'Facility Manager', 'Financial_manager',
+    'Waste Management Supervisor', 'lab_supervisor'])(
+    'a %s can be picked',
+    async (role) => {
+      const { data } = await pick(await makeUser(null, { role }));
+      expect(data.stage).toBe('SUPERVISOR');
+    },
+  );
+
+  it.each(['SENIOR_MANAGER', 'MANAGER'])('anyone whose level is %s can be picked', async (level) => {
+    const user = await makeUser(null, { role: 'staff' });
+    await User.updateOne({ _id: user._id }, { $set: { level } });
+    await expect(pick(user)).resolves.toBeDefined();
+  });
+
+  it.each([
+    ['staff', null], ['Accountant', null], ['human_resources', null], ['Director', null],
+    ['staff', 'ASSISTANT_MANAGER'], ['staff', 'SENIOR_STAFF'], ['staff', 'JUNIOR_STAFF'],
+  ])('a %s with level %s is refused', async (role, level) => {
+    const user = await makeUser(null, { role });
+    if (level) await User.updateOne({ _id: user._id }, { $set: { level } });
+    expect((await failureOf(pick(user))).message).toBe('SUPERVISOR_NOT_ELIGIBLE');
+    expect(await LeaveRequest.countDocuments()).toBe(0);
+  });
+
+  it('the API says why it was refused', async () => {
+    const applicant = await makeUser('JUNIOR');
+    const notAManager = await makeUser(null, { role: 'staff' });
+    mockCurrentUser = { userId: String(applicant._id), role: 'staff' };
+    const { startDate, endDate } = workingDays(1);
+    const res = await request(app).post('/api/v2/leave/requests').send({
+      leaveType: 'Casual',
+      startDate: startDate.toISOString().slice(0, 10),
+      endDate: endDate.toISOString().slice(0, 10),
+      reason: 'Family matters to attend to',
+      ...formFields(notAManager),
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/manager, a supervisor or an admin/);
+  });
+
+  it('GET /colleagues marks who can supervise; the reliever list still has everyone', async () => {
+    const me = await makeUser('JUNIOR', { name: 'Me' });
+    await makeUser(null, { name: 'A Manager', role: 'PVT_manager' });
+    await makeUser(null, { name: 'An Admin', role: 'admin' });
+    await makeUser(null, { name: 'A Supervisor', role: 'lab_supervisor' });
+    const levelled = await makeUser(null, { name: 'B Levelled', role: 'staff' });
+    await User.updateOne({ _id: levelled._id }, { $set: { level: 'MANAGER' } });
+    await makeUser(null, { name: 'Plain Staff', role: 'staff' });
+    mockCurrentUser = { userId: String(me._id), role: 'staff' };
+
+    const { body } = await request(app).get('/api/v2/leave/colleagues');
+    const byName = Object.fromEntries(body.data.map((p) => [p.name, p.canSupervise]));
+
+    expect(byName).toEqual({
+      'A Manager': true, 'An Admin': true, 'A Supervisor': true, 'B Levelled': true, 'Plain Staff': false,
+    });
+    expect(body.data[0]).not.toHaveProperty('level');
+  });
+});
+
+describe('no supervisor named', () => {
+  const asUser = (u) => ({ userId: String(u._id), role: u.role, name: u.name });
+  const applyWithout = (applicant, extra = {}) =>
+    leaveService.createRequest(String(applicant._id), {
+      leaveType: 'Annual',
+      ...workingDays(3),
+      reason: 'Family matters to attend to',
+      leaveAddress: '12 Example Street, Port Harcourt',
+      declaration: true,
+      ...extra,
+    });
+
+  async function pvt() {
+    const head = await makeUser(null, { name: 'Head of PVT', Department: 'PVT', role: 'PVT_manager' });
+    await Department.create({ name: 'PVT', headOfDepartment: { user: head._id } });
+    const applicant = await makeUser('JUNIOR', { name: 'Applicant', Department: 'PVT' });
+    return { head, applicant };
+  }
+
+  it('goes straight to the head of department, with the supervisor step recorded as skipped', async () => {
+    const { head, applicant } = await pvt();
+    const { data } = await applyWithout(applicant, { supervisor: '' });
+
+    expect(data.stage).toBe('HOD');
+    expect(data.supervisor).toBeNull();
+    expect(data.approvals.map((a) => [a.stage, a.decision, a.comment])).toEqual([
+      ['SUPERVISOR', 'Skipped', 'No supervisor named'],
+    ]);
+
+    // The head sees it waiting; the request then follows the normal chain to the end
+    mockCurrentUser = asUser(head);
+    const awaiting = await request(app).get('/api/v2/leave/requests?scope=awaiting');
+    expect(awaiting.body.data.map((r) => String(r._id))).toEqual([String(data._id)]);
+
+    const { data: afterHod } = await leaveService.approveRequest(asUser(head), data._id);
+    expect(afterHod.stage).toBe('MD');
+    await approveFully(data._id);
+    expect((await balanceOf(applicant)).Annual.taken).toBe(3);
+  });
+
+  it('skips further steps that do not apply: a head of department applying goes to the MD', async () => {
+    const { head } = await pvt();
+    await LeaveBalance.deleteMany({});
+    await User.updateOne({ _id: head._id }, { $set: { leaveCategory: 'MANAGER' } });
+
+    const { data } = await applyWithout(head);
+
+    expect(data.stage).toBe('MD');
+    expect(data.approvals.map((a) => [a.stage, a.comment])).toEqual([
+      ['SUPERVISOR', 'No supervisor named'],
+      ['HOD', 'Applicant is the head of department'],
+    ]);
+  });
+
+  it('with no head of department set, it waits at HOD for an admin to sign on their behalf', async () => {
+    const applicant = await makeUser('JUNIOR', { Department: 'IT' });
+    const { data } = await applyWithout(applicant);
+
+    expect(data.stage).toBe('HOD');
+    const { data: signed } = await leaveService.approveRequest(ADMIN, data._id);
+    expect(signed.stage).toBe('MD');
+    expect(signed.approvals.at(-1)).toMatchObject({ stage: 'HOD', decision: 'Approved', onBehalf: true });
+  });
+
+  it('a supervisor who is named must still be a manager, supervisor or admin', async () => {
+    const { applicant } = await pvt();
+    const staff = await makeUser(null);
+    expect((await failureOf(applyWithout(applicant, { supervisor: String(staff._id) }))).message)
+      .toBe('SUPERVISOR_NOT_ELIGIBLE');
+  });
+});
+
+describe('HR in the leave admin panel', () => {
+  let hr;
+  let staff;
+  const as = (u) => { mockCurrentUser = { userId: String(u._id), role: u.role, name: u.name }; };
+
+  beforeEach(async () => {
+    hr = await makeUser(null, { role: 'human_resources', name: 'HR Officer' });
+    staff = await makeUser('JUNIOR', { name: 'Some Staff' });
+  });
+
+  it("sees everyone's requests, can filter by employee and export; staff still only see their own", async () => {
+    const other = await makeUser('JUNIOR', { name: 'Other Staff' });
+    const a = (await ask(staff, 'Casual', 1)).data;
+    const b = (await ask(other, 'Casual', 1, { offsetWeeks: 2 })).data;
+
+    as(hr);
+    const all = await request(app).get('/api/v2/leave/requests');
+    expect(all.body.data.map((r) => String(r._id)).sort()).toEqual([String(a._id), String(b._id)].sort());
+    const one = await request(app).get(`/api/v2/leave/requests?userId=${other._id}`);
+    expect(one.body.data.map((r) => String(r._id))).toEqual([String(b._id)]);
+    expect((await request(app).get('/api/v2/leave/requests/export')).status).toBe(200);
+
+    as(staff);
+    const mine = await request(app).get('/api/v2/leave/requests');
+    expect(mine.body.data.map((r) => String(r._id))).toEqual([String(a._id)]);
+    expect((await request(app).get('/api/v2/leave/requests/export')).status).toBe(403);
+  });
+
+  it('can set staff categories, per-person entitlements and the leave policy', async () => {
+    as(hr);
+    expect((await request(app).put(`/api/v2/leave/category/${staff._id}`).send({ category: 'SENIOR' })).status).toBe(200);
+    expect((await User.findById(staff._id)).leaveCategory).toBe('SENIOR');
+
+    const ent = await request(app).put(`/api/v2/leave/balance/${staff._id}`).send({ leaveType: 'Casual', entitlement: 4 });
+    expect(ent.status).toBe(200);
+    expect((await balanceOf(staff, THIS_YEAR)).Casual).toMatchObject({ entitlement: 4, override: true });
+
+    expect((await request(app).put('/api/v2/leave/policy').send({ Casual: 4 })).status).toBe(200);
+    expect((await LeavePolicy.findOne()).Casual).toBe(4);
+  });
+
+  it("still can't hard-delete, cancel someone's approved leave, or sign other people's steps", async () => {
+    const req = (await ask(staff, 'Casual', 1)).data;
+
+    as(hr);
+    expect((await request(app).put(`/api/v2/leave/requests/${req._id}/approve`).send({})).status).toBe(403); // supervisor's step
+
+    await approveFully(req._id);
+    expect((await request(app).put(`/api/v2/leave/requests/${req._id}/cancel`)).status).toBe(403);
+    expect((await request(app).delete(`/api/v2/leave/requests/${req._id}/hard`)).status).toBe(403);
+    expect((await LeaveRequest.findById(req._id)).status).toBe('Approved');
+  });
+
+  it('staff still cannot change categories, entitlements or the policy', async () => {
+    as(staff);
+    expect((await request(app).put(`/api/v2/leave/category/${staff._id}`).send({ category: 'MANAGER' })).status).toBe(403);
+    expect((await request(app).put(`/api/v2/leave/balance/${staff._id}`).send({ leaveType: 'Casual', entitlement: 30 })).status).toBe(403);
+    expect((await request(app).put('/api/v2/leave/policy').send({ Casual: 30 })).status).toBe(403);
+  });
+});
+
+// ── Who each step is waiting for ─────────────────────────────────────────────
+
+describe('approver names on pending requests', () => {
+  async function office({ withHead = true } = {}) {
+    const head = await makeUser(null, { name: 'Head of PVT', Department: 'PVT', role: 'PVT_manager' });
+    if (withHead) await Department.create({ name: 'PVT', headOfDepartment: { user: head._id } });
+    const applicant = await makeUser('JUNIOR', { name: 'Applicant', Department: 'PVT' });
+    const supervisor = await makeUser(null, { name: 'Supervisor', Department: 'PVT', role: 'PVT_manager' });
+    const director = await makeUser(null, { name: 'The MD', role: 'Director' });
+    const hrA = await makeUser(null, { name: 'Zara HR', role: 'human_resources' });
+    const hrB = await makeUser(null, { name: 'Ada HR', role: 'human_resources' });
+    return { head, applicant, supervisor, director, hrA, hrB };
+  }
+
+  const apply = (applicant, supervisor) =>
+    leaveService.createRequest(String(applicant._id), {
+      leaveType: 'Annual',
+      ...workingDays(2),
+      reason: 'Family matters to attend to',
+      ...formFields(supervisor),
+    });
+
+  it('names the supervisor, head of department, Directors and HR for every step', async () => {
+    const { applicant, supervisor } = await office();
+    const { data } = await apply(applicant, supervisor);
+
+    const out = await leaveService.withApprovers(data);
+
+    expect(out.approvers).toEqual({
+      SUPERVISOR: ['Supervisor'],
+      HOD: ['Head of PVT'],
+      MD: ['The MD'],
+      HR: ['Ada HR', 'Zara HR'],
+    });
+    expect(out.status).toBe('Pending');
+    expect(out.supervisor.name).toBe('Supervisor');
+  });
+
+  it('gives an empty list when the department has no head', async () => {
+    const { applicant, supervisor } = await office({ withHead: false });
+    const { data } = await apply(applicant, supervisor);
+
+    expect((await leaveService.withApprovers(data)).approvers.HOD).toEqual([]);
+  });
+
+  it('leaves approvers off requests that are no longer pending, and handles lists', async () => {
+    const { applicant, supervisor } = await office();
+    const { data: open } = await apply(applicant, supervisor);
+    const { data: gone } = await leaveService.cancelRequest({ userId: String(applicant._id), role: 'staff' }, open._id);
+    const { data: again } = await apply(applicant, supervisor);
+
+    const [a, b] = await leaveService.withApprovers([gone, again]);
+
+    expect(a.approvers).toBeNull();
+    expect(b.approvers.HOD).toEqual(['Head of PVT']);
+  });
+
+  it('the API sends approvers with the request list and a single request', async () => {
+    const { applicant, supervisor } = await office();
+    const { data } = await apply(applicant, supervisor);
+    mockCurrentUser = { userId: String(applicant._id), role: 'staff' };
+
+    const list = await request(app).get('/api/v2/leave/requests');
+    const one = await request(app).get(`/api/v2/leave/requests/${data._id}`);
+
+    expect(list.status).toBe(200);
+    expect(list.body.data[0].approvers.HOD).toEqual(['Head of PVT']);
+    expect(one.body.data.approvers.MD).toEqual(['The MD']);
   });
 });

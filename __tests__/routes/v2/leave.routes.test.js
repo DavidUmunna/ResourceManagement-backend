@@ -70,6 +70,7 @@ function withSession(session) {
 describe('Leave Routes', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    leaveService.withApprovers.mockImplementation(async (d) => d);
     mockRedisClient.connect.mockResolvedValue();
     mockRedisClient.expire.mockResolvedValue();
   });
@@ -121,7 +122,6 @@ describe('Leave Routes', () => {
     });
 
     it.each([
-      ['no supervisor', { supervisor: undefined }, 'Supervisor is required'],
       ['a malformed supervisor id', { supervisor: 'bob' }, 'Supervisor is not valid'],
       ['a malformed reliever id', { reliever: 'bob' }, 'Reliever is not valid'],
       ['no leave address', { leaveAddress: '  ' }, 'Address while on leave is required'],
@@ -139,6 +139,22 @@ describe('Leave Routes', () => {
       expect(res.body.errors).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
       expect(leaveService.createRequest).not.toHaveBeenCalled();
     });
+
+    it.each([['left out', undefined], ['left blank', '']])(
+      'accepts a request with the supervisor %s (it goes to the head of department)',
+      async (_label, supervisor) => {
+        withSession(STAFF_SESSION);
+        leaveService.createRequest.mockResolvedValue({ data: { _id: 'r1' } });
+
+        const res = await request(buildApp())
+          .post('/api/v2/leave/requests')
+          .set('Cookie', ['sessionId=s1'])
+          .send({ ...VALID_REQUEST_BODY, supervisor });
+
+        expect(res.status).toBe(201);
+        expect(leaveService.createRequest).toHaveBeenCalled();
+      },
+    );
 
     it('returns 400 when the applicant names themselves as supervisor', async () => {
       const me = '64b0c0ffee00000000000001';

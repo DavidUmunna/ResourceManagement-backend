@@ -67,11 +67,26 @@ const LeaveRequestSchema = new Schema(
       confirmedBalance: { type: Number, default: null }, // days left after this leave
       resumptionDate: { type: Date, default: null },
     },
+
+    // Finance section ("Leave Allowance Due" by HR, "Leave Allowance Paid" by Finance).
+    // Only on an approved Annual leave, and only one per employee per year.
+    allowance: {
+      amount: { type: Number, default: null, min: 0 }, // naira; null = not entered
+      setBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+      setByName: { type: String, default: '' },
+      setAt: { type: Date, default: null },
+      paidAt: { type: Date, default: null }, // null = not paid yet
+      paidBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+      paidByName: { type: String, default: '' },
+      paidOnBehalf: { type: Boolean, default: false }, // an admin recorded it for Finance
+      reference: { type: String, trim: true, default: '' }, // payment / voucher reference
+    },
   },
   { timestamps: true }
 );
 
 LeaveRequestSchema.index({ status: 1, stage: 1 });
 LeaveRequestSchema.index({ supervisor: 1, status: 1 });
+LeaveRequestSchema.index({ user: 1, 'allowance.amount': 1 });
 
 module.exports = model('LeaveRequest', LeaveRequestSchema);

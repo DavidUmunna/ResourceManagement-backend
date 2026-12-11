@@ -163,7 +163,7 @@ describe('through the leave service', () => {
   };
 
   async function approvedUnpaid(user, startOffset, endOffset) {
-    const supervisor = await makeUser();
+    const supervisor = await makeUser('On-Site', { role: 'PVT_manager' });
     const { data } = await leaveService.createRequest(String(user._id), {
       leaveType: 'Unpaid', // no allowance needed
       startDate: fromToday(startOffset),

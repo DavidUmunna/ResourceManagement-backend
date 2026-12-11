@@ -90,6 +90,22 @@ const ApprovalDecision = { APPROVED: 'Approved', DISAPPROVED: 'Disapproved', SKI
 const MD_ROLES = ['Director'];
 const HR_ROLES = ['human_resources'];
 
+// Who can be picked as the supervisor (first approver) on form LF 01: managers, supervisors
+// and admins. That is anyone with one of these roles, or whose users.level is Senior Manager / Manager.
+const SUPERVISOR_ROLES = [
+  'admin', 'global_admin',
+  'Waste Management Manager', 'Logistics Manager', 'PVT_manager', 'Environmental_lab_manager',
+  'Financial_manager', 'Contracts_manager', 'BD_manager', 'Engineering_manager', 'Facility Manager',
+  'Waste Management Supervisor', 'lab_supervisor',
+];
+const SUPERVISOR_LEVELS = ['SENIOR_MANAGER', 'MANAGER'];
+
+// Finance section of LF 01 ("Leave Allowance Due / Paid"). HR enters the amount due; these
+// roles record the payment. Paid once a year per employee, with an Annual leave.
+const FINANCE_ROLES = ['Accountant', 'Financial_manager'];
+const ALLOWANCE_LEAVE_TYPE = 'Annual';
+const MAX_ALLOWANCE_AMOUNT = 100000000; // ₦100m: guards against a mistyped extra zero or three
+
 // "Applications for planned leave should be submitted ... at least 2 weeks before leave start date."
 // Shorter notice is allowed but flagged to approvers.
 const NOTICE_DAYS = 14;
@@ -102,6 +118,11 @@ module.exports = {
   ApprovalDecision,
   MD_ROLES,
   HR_ROLES,
+  FINANCE_ROLES,
+  SUPERVISOR_ROLES,
+  SUPERVISOR_LEVELS,
+  ALLOWANCE_LEAVE_TYPE,
+  MAX_ALLOWANCE_AMOUNT,
   NOTICE_DAYS,
   NOTICE_LEAVE_TYPES,
   LeaveType,

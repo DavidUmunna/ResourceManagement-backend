@@ -43,4 +43,12 @@ router.get('/colleagues', auth, leaveController.listColleagues);
 // Admin or HR: staff ID, date of joining, position
 router.put('/employee/:userId', auth, leaveController.updateEmployeeDetails);
 
+// ── Leave allowance (Finance section of LF 01) ──────────────────────────────
+// Finance (Accountant / Financial_manager), HR and admins: allowances due and paid
+router.get('/allowances', auth, leaveController.listAllowances);
+// HR or admin: "Leave Allowance Due" on an approved Annual leave (once a year per employee)
+router.put('/requests/:id/allowance', auth, leaveController.setAllowanceDue);
+// Finance or admin: "Leave Allowance Paid"
+router.put('/requests/:id/allowance/paid', auth, leaveController.markAllowancePaid);
+
 module.exports = router;

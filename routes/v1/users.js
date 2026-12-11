@@ -9,6 +9,7 @@ const {transporter} = require('../../emailnotification/emailNotification');
 const csrf=require("csurf")
 const csrfProtection=csrf({cookie:true})
 const { DEPARTMENT_ADMIN_ROLES, USER_ADMIN_ROLES } = require("../../constants/department.constants")
+const { USER_LEVELS } = require("../../constants/userLevel.constants")
 const Department = require("../../models/Department")
 const { isHeadOfAnyDepartment } = require("../../services/departmentAccess")
 const membership = require("../../services/departmentMembership")
@@ -229,8 +230,12 @@ router.put("/reset-password", async (req, res) => {
 
 router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
   try{
-    const {Department,canApprove,name,email,password,role,WorkStatus}=req.body
+    const {Department,canApprove,name,email,password,role,WorkStatus,level}=req.body
     const {id}=req.params
+    // level: one of USER_LEVELS, or null / '' to clear it. Left alone when not sent.
+    if (level !== undefined && level !== null && level !== '' && !USER_LEVELS.includes(level)) {
+      return res.status(400).json({ success:false, message:`Level must be one of: ${USER_LEVELS.join(', ')}` })
+    }
     const user_update=await User.findById(id)
     if (!user_update) {
       return res.status(404).json({ message: "User not found" });
@@ -256,6 +261,9 @@ router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
     }
     if(role){
       user_update.role=role
+    }
+    if (level !== undefined) {
+      user_update.level = level || null
     }
     if (typeof password === 'string' && password.trim() !== '') {
       const hashedPassword = await bcrypt.hash(password, 10);

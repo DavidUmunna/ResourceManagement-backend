@@ -11,6 +11,8 @@ const {
   ApprovalDecision,
   MD_ROLES,
   HR_ROLES,
+  FINANCE_ROLES,
+  ALLOWANCE_LEAVE_TYPE,
   NOTICE_DAYS,
   NOTICE_LEAVE_TYPES,
 } = require('../constants/leave.constants');
@@ -54,6 +56,8 @@ const allowanceOf = (block) => (block?.entitlement || 0) + (block?.carriedOver |
 const isAdmin = (user) => ADMIN_ROLES.includes(user.role);
 // HR keeps the employee details and carry-over on the form up to date.
 const canManageRecords = (user) => isAdmin(user) || HR_ROLES.includes(user.role);
+// Accounts staff who record leave allowance payments
+const isFinance = (user) => FINANCE_ROLES.includes(user.role);
 const sameId = (a, b) => Boolean(a && b) && String(a._id || a) === String(b._id || b);
 
 function leaveError(code, detail) {
@@ -181,7 +185,11 @@ exports.createRequest = async (userId, payload) => {
   const user = await User.findById(userId);
   if (!user) throw new Error('USER_NOT_FOUND');
 
-  if (!(await leaveRepository.userExists(payload.supervisor))) throw new Error('SUPERVISOR_NOT_FOUND');
+  // The supervisor is optional. When named, they must exist and be a manager, supervisor or admin.
+  if (payload.supervisor) {
+    if (!(await leaveRepository.userExists(payload.supervisor))) throw new Error('SUPERVISOR_NOT_FOUND');
+    if (!(await leaveRepository.canBeSupervisor(payload.supervisor))) throw new Error('SUPERVISOR_NOT_ELIGIBLE');
+  }
   if (payload.reliever && !(await leaveRepository.userExists(payload.reliever))) {
     throw new Error('RELIEVER_NOT_FOUND');
   }
@@ -214,6 +222,19 @@ exports.createRequest = async (userId, payload) => {
   noticeCutoff.setDate(noticeCutoff.getDate() + NOTICE_DAYS);
   const shortNotice = NOTICE_LEAVE_TYPES.includes(payload.leaveType) && start < noticeCutoff;
 
+  // No supervisor named: the supervisor step is recorded as skipped and the request starts at
+  // the next step that applies (normally the head of department; HOD/MD skips work as usual).
+  let stage = ApprovalStage.SUPERVISOR;
+  let approvals = [];
+  if (!payload.supervisor) {
+    const next = await nextStage({ user }, ApprovalStage.SUPERVISOR, []);
+    stage = next.stage;
+    approvals = [
+      { stage: ApprovalStage.SUPERVISOR, decision: ApprovalDecision.SKIPPED, comment: 'No supervisor named', at: new Date() },
+      ...next.skipped,
+    ];
+  }
+
   const request = await leaveRepository.createRequest({
     user: userId,
     leaveType: payload.leaveType,
@@ -221,13 +242,14 @@ exports.createRequest = async (userId, payload) => {
     endDate: end,
     daysRequested,
     reason: payload.reason,
-    supervisor: payload.supervisor,
+    supervisor: payload.supervisor || null,
     reliever: payload.reliever || null,
     leaveAddress: payload.leaveAddress,
     declaredAt: new Date(),
     shortNotice,
     snapshot,
-    stage: ApprovalStage.SUPERVISOR,
+    stage,
+    approvals,
   });
 
   return { data: request };
@@ -251,9 +273,10 @@ exports.getRequests = async (currentUser, query = {}) => {
 
   let filter;
   if (scope === 'awaiting') filter = await awaitingFilter(currentUser);
-  else filter = isAdmin(currentUser) ? {} : { user: currentUser.userId };
+  // Admins and HR see everyone's requests (the leave admin panel); others see their own
+  else filter = canManageRecords(currentUser) ? {} : { user: currentUser.userId };
 
-  if (userId && isAdmin(currentUser)) filter.user = userId;
+  if (userId && canManageRecords(currentUser)) filter.user = userId;
   if (status && scope !== 'awaiting') filter.status = status;
   if (leaveType) filter.leaveType = leaveType;
   if (startDate || endDate) {
@@ -292,10 +315,51 @@ exports.getRequestById = async (currentUser, requestId) => {
     sameId(request.supervisor, me) ||
     sameId(request.reliever, me) ||
     (request.approvals || []).some((a) => sameId(a.by, me)) ||
+    (isFinance(currentUser) && request.allowance?.amount != null) ||
     (request.status === LeaveStatus.PENDING && (await authorityAt(currentUser, request)));
   if (!involved) throw new Error('FORBIDDEN');
 
   return { data: request };
+};
+
+/**
+ * Adds `approvers` to pending requests: the names of who can sign each step, so the
+ * "Waiting for" field can say "Head of Department (Jane Doe)" and the form can show the
+ * later steps. { SUPERVISOR: [..], HOD: [..], MD: [..], HR: [..] }; an empty list means
+ * nobody is set (an admin can sign on their behalf). Other requests get approvers: null.
+ * Takes one request or a list (documents or plain objects) and returns plain objects.
+ */
+exports.withApprovers = async (data) => {
+  const list = Array.isArray(data) ? data : [data];
+  const plain = list.map((r) => (r && typeof r.toJSON === 'function' ? r.toJSON() : r));
+  const pending = plain.filter((r) => r && r.status === LeaveStatus.PENDING);
+
+  let heads = {};
+  let directors = [];
+  let hr = [];
+  if (pending.length) {
+    [heads, directors, hr] = await Promise.all([
+      leaveRepository.departmentHeadNames(pending.map((r) => r.user?.Department)),
+      leaveRepository.namesWithRoles(MD_ROLES),
+      leaveRepository.namesWithRoles(HR_ROLES),
+    ]);
+  }
+
+  const out = plain.map((r) => {
+    if (!r) return r;
+    if (r.status !== LeaveStatus.PENDING) return { ...r, approvers: null };
+    const head = heads[r.user?.Department];
+    return {
+      ...r,
+      approvers: {
+        [ApprovalStage.SUPERVISOR]: r.supervisor?.name ? [r.supervisor.name] : [],
+        [ApprovalStage.HOD]: head ? [head] : [],
+        [ApprovalStage.MD]: directors,
+        [ApprovalStage.HR]: hr,
+      },
+    };
+  });
+  return Array.isArray(data) ? out : out[0];
 };
 
 /**
@@ -513,16 +577,150 @@ exports.updateEmployeeDetails = async (currentUser, targetUserId, fields) => {
   return { data: user };
 };
 
+// ── Leave allowance (money): Finance section of form LF 01 ──────────────────
+// HR enters "Leave Allowance Due" on an approved Annual leave, once per employee per year;
+// Finance (Accountant / Financial_manager) records "Leave Allowance Paid". Admins can do
+// either on their behalf. Nobody handles their own allowance.
+
+// Leave dates are calendar days stored at UTC midnight
+const fmtDay = (d) =>
+  new Date(d).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'UTC' });
+
+// The employee's other request that already carries this year's allowance, if any.
+// A paid allowance keeps counting even if its leave was later cancelled.
+function allowanceElsewhere(request) {
+  const year = new Date(request.startDate).getFullYear();
+  return leaveRepository.findRequest({
+    _id: { $ne: request._id },
+    user: request.user._id || request.user,
+    'allowance.amount': { $ne: null },
+    startDate: { $gte: new Date(year, 0, 1), $lt: new Date(year + 1, 0, 1) },
+    $or: [{ status: LeaveStatus.APPROVED }, { 'allowance.paidAt': { $ne: null } }],
+  });
+}
+
+exports.setAllowanceDue = async (currentUser, requestId, amount) => {
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
+  const request = await leaveRepository.getRequestById(requestId);
+  if (!request) throw new Error('NOT_FOUND');
+  if (sameId(request.user, currentUser.userId)) throw new Error('OWN_ALLOWANCE');
+  if (request.leaveType !== ALLOWANCE_LEAVE_TYPE) throw new Error('ALLOWANCE_NOT_ANNUAL');
+  if (request.status !== LeaveStatus.APPROVED) throw new Error('ALLOWANCE_NOT_APPROVED');
+  if (request.allowance?.paidAt) throw new Error('ALLOWANCE_ALREADY_PAID');
+
+  if (amount !== null) {
+    const other = await allowanceElsewhere(request);
+    if (other) {
+      throw leaveError('ALLOWANCE_ALREADY_GIVEN', {
+        requestId: other._id,
+        reason: `This year's leave allowance is already on the ${fmtDay(other.startDate)} leave.`,
+      });
+    }
+  }
+
+  const me = await User.findById(currentUser.userId).select('name').lean();
+  const set = amount === null
+    ? { 'allowance.amount': null, 'allowance.setBy': null, 'allowance.setByName': '', 'allowance.setAt': null }
+    : {
+        'allowance.amount': amount,
+        'allowance.setBy': currentUser.userId,
+        'allowance.setByName': me?.name || '',
+        'allowance.setAt': new Date(),
+      };
+  // Conditional, so it can't change an amount Finance has just paid
+  const updated = await leaveRepository.transitionRequest(
+    requestId,
+    { status: LeaveStatus.APPROVED, 'allowance.paidAt': null },
+    { $set: set },
+  );
+  if (!updated) throw new Error('ALLOWANCE_ALREADY_PAID');
+  return { data: updated };
+};
+
+exports.markAllowancePaid = async (currentUser, requestId, reference = '') => {
+  const finance = isFinance(currentUser);
+  if (!finance && !isAdmin(currentUser)) throw new Error('FORBIDDEN');
+  const request = await leaveRepository.getRequestById(requestId);
+  if (!request) throw new Error('NOT_FOUND');
+  if (sameId(request.user, currentUser.userId)) throw new Error('OWN_ALLOWANCE');
+  if (request.allowance?.paidAt) throw new Error('ALLOWANCE_ALREADY_PAID');
+  if (request.allowance?.amount == null) throw new Error('ALLOWANCE_NOT_SET');
+  if (request.status !== LeaveStatus.APPROVED) throw new Error('ALLOWANCE_NOT_APPROVED');
+
+  const me = await User.findById(currentUser.userId).select('name').lean();
+  // Conditional on the amount HR entered still being there and unpaid, so a double click
+  // records one payment and a payment can't land on an amount HR has just cleared.
+  const updated = await leaveRepository.transitionRequest(
+    requestId,
+    { status: LeaveStatus.APPROVED, 'allowance.paidAt': null, 'allowance.amount': request.allowance.amount },
+    {
+      $set: {
+        'allowance.paidAt': new Date(),
+        'allowance.paidBy': currentUser.userId,
+        'allowance.paidByName': me?.name || '',
+        'allowance.paidOnBehalf': !finance,
+        'allowance.reference': reference,
+      },
+    },
+  );
+  if (!updated) throw new Error('ALLOWANCE_CHANGED');
+  return { data: updated };
+};
+
+// HR's to-do list: approved Annual leaves with no amount yet, leaving out anyone whose
+// allowance for that year is already on another leave. Newest leave first, at most 100.
+async function allowancesToEnter() {
+  const candidates = await leaveRepository.getAllRequests(
+    { status: LeaveStatus.APPROVED, leaveType: ALLOWANCE_LEAVE_TYPE, 'allowance.amount': null },
+    { limit: 100, sort: { startDate: -1 } },
+  );
+  if (!candidates.length) return [];
+  const given = await leaveRepository.findRequests(
+    {
+      user: { $in: candidates.map((r) => r.user._id) },
+      'allowance.amount': { $ne: null },
+      $or: [{ status: LeaveStatus.APPROVED }, { 'allowance.paidAt': { $ne: null } }],
+    },
+    'user startDate',
+  );
+  const taken = new Set(given.map((r) => `${r.user}:${new Date(r.startDate).getFullYear()}`));
+  return candidates.filter((r) => !taken.has(`${r.user._id}:${new Date(r.startDate).getFullYear()}`));
+}
+
+// status: 'due' (entered, not paid), 'paid', 'unset' (HR: still needs an amount), or both due and paid.
+exports.listAllowances = async (currentUser, query = {}) => {
+  if (!isFinance(currentUser) && !canManageRecords(currentUser)) throw new Error('FORBIDDEN');
+  if (query.status === 'unset') {
+    if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
+    const data = await allowancesToEnter();
+    return { data, total: data.length, page: 1, limit: 100, totalPages: 1 };
+  }
+  const due = { status: LeaveStatus.APPROVED, 'allowance.amount': { $ne: null }, 'allowance.paidAt': null };
+  const paid = { 'allowance.amount': { $ne: null }, 'allowance.paidAt': { $ne: null } };
+  let filter;
+  if (query.status === 'due') filter = due;
+  else if (query.status === 'paid') filter = paid;
+  else filter = { $or: [due, paid] };
+
+  const pageNum = Math.max(1, parseInt(query.page) || 1);
+  const limitNum = Math.min(100, Math.max(1, parseInt(query.limit) || 50));
+  const [requests, total] = await Promise.all([
+    leaveRepository.getAllRequests(filter, { skip: (pageNum - 1) * limitNum, limit: limitNum }),
+    leaveRepository.countRequests(filter),
+  ]);
+  return { data: requests, total, page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) };
+};
+
 // People an employee can name as supervisor or reliever.
 exports.listColleagues = async (currentUser) => {
   const people = await leaveRepository.listColleagues(currentUser.userId);
   return { data: people };
 };
 
-// Admin sets (or clears, with null) a user's staff category. Their current-year
+// Admin or HR sets (or clears, with null) a user's staff category. Their current-year
 // entitlements follow immediately, except any an admin has overridden.
 exports.setCategory = async (currentUser, targetUserId, category) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
   if (category !== null && !LEAVE_CATEGORIES.includes(category)) throw new Error('INVALID_CATEGORY');
 
   const user = await leaveRepository.setUserCategory(targetUserId, category);
@@ -538,15 +736,15 @@ exports.getPolicy = async () => {
 };
 
 exports.updatePolicy = async (currentUser, updates) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
   const policy = await leaveRepository.updatePolicy(updates);
   return { data: policy };
 };
 
-// Admin override of one user's entitlement for one leave type this year.
+// Admin or HR override of one user's entitlement for one leave type this year.
 // With `reset`, the override is dropped and the type goes back to the policy/category value.
 exports.updateEntitlement = async (currentUser, targetUserId, leaveType, entitlement, { reset = false } = {}) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
 
   const user = await User.findById(targetUserId);
   if (!user) throw new Error('USER_NOT_FOUND');
@@ -561,7 +759,7 @@ exports.updateEntitlement = async (currentUser, targetUserId, leaveType, entitle
 };
 
 exports.exportRequests = async (currentUser, query = {}) => {
-  if (!ADMIN_ROLES.includes(currentUser.role)) throw new Error('FORBIDDEN');
+  if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
 
   // Reuse the same filter logic as getRequests
   const filter = {};

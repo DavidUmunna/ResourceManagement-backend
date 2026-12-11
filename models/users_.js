@@ -1,5 +1,6 @@
 const {Schema, model}=require('mongoose')
 const { LEAVE_CATEGORIES } = require('../constants/leave.constants')
+const { USER_LEVELS } = require('../constants/userLevel.constants')
 
 
 const UserSchema = new Schema({
@@ -21,6 +22,9 @@ const UserSchema = new Schema({
   // Staff grade for leave (MANAGER | ASSISTANT_MANAGER | SENIOR | JUNIOR). Decides annual leave.
   // Unset until HR assigns it; annual leave can't be requested without it.
   leaveCategory:{type:String,enum:[...LEAVE_CATEGORIES,null],default:null},
+  // Level in the organisation (SENIOR_MANAGER | MANAGER | ASSISTANT_MANAGER | SENIOR_STAFF |
+  // JUNIOR_STAFF). Set by hand from the Users panel; null until someone sets it.
+  level:{type:String,enum:[...USER_LEVELS,null],default:null},
   // Shown on the leave application form (LF 01); set by HR/admin
   employeeId:{type:String,trim:true,default:''},
   joiningDate:{type:Date,default:null},

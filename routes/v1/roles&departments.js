@@ -73,7 +73,8 @@ router.post("/",auth,monitorLogger,async(req,res)=>{
             rbac_object["LEAVE_SUMMARY_ROLES"]=["Director","global_admin"]
         }
         if (item.LEAVE_ADMIN_ROLES){
-            rbac_object["LEAVE_ADMIN_ROLES"]=["admin","global_admin"]
+            // HR runs leave records from the admin panel too (what they may do there is checked per action)
+            rbac_object["LEAVE_ADMIN_ROLES"]=["admin","global_admin","human_resources"]
         }
         if (item.FEEDBACK_ADMIN_ROLES){
             rbac_object["FEEDBACK_ADMIN_ROLES"]=["global_admin"]
