@@ -13,6 +13,8 @@ const path = require('path');
 const KpiTemplate = require('../models/KpiTemplate');
 const LeavePolicy = require('../models/LeavePolicy');
 const { parseStaffCsv, seedStaffLeaveSheet } = require('./staffLeavePolicy.service');
+const { runOnce } = require('./oneTimeJobs.service');
+const { repairMissingApprovals } = require('./approvalRepair.service');
 
 // HR's "Staff list for leave management" sheet: name -> leave category
 const STAFF_SHEET = path.join(__dirname, '..', 'migrationScripts', 'data', 'staff-leave-categories.csv');
@@ -87,6 +89,21 @@ async function seedStaffSheet(file = STAFF_SHEET) {
   return done ? Object.values(done).join('; ') : null;
 }
 
+// One-time: give an approval chain to orders the old create flow left without one.
+// Runs on the first start after deploy only; the result is kept in the onetimejobs collection.
+const REPAIR_APPROVALS_JOB = 'repair-missing-approval-chains-v1';
+
+async function repairApprovalChainsOnce() {
+  const { ran, result } = await runOnce(REPAIR_APPROVALS_JOB, () =>
+    repairMissingApprovals({ apply: true, log: (line) => console.log(`[po-approvals] ${line}`) })
+  );
+  if (!ran) return null;
+  if (result.failed.length) {
+    console.error(`[po-approvals] ${result.failed.length} order(s) still have no approvers:`, JSON.stringify(result.failed));
+  }
+  return `checked ${result.found} order(s), repaired ${result.fixed}, ${result.failed.length} need attention`;
+}
+
 // Runs every startup seed. Never throws: a seed failure is logged, not fatal.
 async function runStartupSeeds() {
   const seeds = [
@@ -97,6 +114,7 @@ async function runStartupSeeds() {
     // Before 'leave policy', so a missing or old-style policy comes from the sheet
     ['staff leave sheet', () => seedStaffSheet()],
     ['leave policy', async () => ((await seedLeavePolicy()) ? 'created defaults' : null)],
+    ['missing approval chains (one-time)', repairApprovalChainsOnce],
   ];
 
   for (const [name, seed] of seeds) {
@@ -115,5 +133,7 @@ module.exports = {
   seedKpiTemplates,
   seedLeavePolicy,
   seedStaffSheet,
+  repairApprovalChainsOnce,
+  REPAIR_APPROVALS_JOB,
   runStartupSeeds,
 };
