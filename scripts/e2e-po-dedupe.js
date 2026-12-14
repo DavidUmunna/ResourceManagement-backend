@@ -58,6 +58,8 @@ async function main() {
   await rc.set(`session:${SID}`, JSON.stringify({ userId: String(STAFF), role: "staff", name: "E2E Staff", email: "e2e-staff@test.com" }));
   // raw insert — the user only needs _id/email/Department for PO create
   await User.collection.insertOne({ _id: STAFF, name: "E2E Staff", email: "e2e-staff@test.com", Department: "waste_management_dep" });
+  // Orders are refused (422 NO_APPROVERS) unless someone can approve them.
+  await User.collection.insertOne({ _id: oid(), name: "E2E Manager", email: "e2e-manager@test.com", Department: "waste_management_dep", role: "Waste Management Manager", canApprove: true, WorkStatus: "On-Site" });
 
   const cr = await request(app).get("/api/csrf-token").set("Cookie", `sessionId=${SID}`);
   const sc = cr.headers["set-cookie"] || [];

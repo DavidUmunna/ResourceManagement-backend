@@ -13,6 +13,7 @@ const { USER_LEVELS } = require("../../constants/userLevel.constants")
 const Department = require("../../models/Department")
 const { isHeadOfAnyDepartment } = require("../../services/departmentAccess")
 const membership = require("../../services/departmentMembership")
+const { removeApproverFromOpenOrders } = require("../../services/approverRouting.service")
 const router=Router()
 
 // Roles that may see full user details (email, role, department, status) in the users list:
@@ -242,6 +243,7 @@ router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
     }
     const previousDepartment = user_update.Department
     const previousName = user_update.name
+    const previousCanApprove = user_update.canApprove
         
     if (Department){
       user_update.Department=Department
@@ -250,14 +252,17 @@ router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
       user_update.email=email
 
     }
-    if (canApprove){
-      user_update.canApprove=canApprove
+    // Sent as a boolean (or "true"/"false"); false must be saved too, to remove approval rights.
+    if (canApprove !== undefined && canApprove !== null && canApprove !== ''){
+      user_update.canApprove = canApprove === true || canApprove === 'true'
     }
     if (name){
       user_update.name=name
     }
-    if(WorkStatus){
+    // Only an actual change counts as the admin setting it: the panel resends the whole form.
+    if(WorkStatus && WorkStatus !== user_update.WorkStatus){
       user_update.WorkStatus=WorkStatus
+      user_update.WorkStatusSetBy='admin'
     }
     if(role){
       user_update.role=role
@@ -278,8 +283,17 @@ router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
     if (name && name !== previousName) {
       await membership.onUserRenamed(user_update._id, name)
     }
+    // Approval rights removed: they can no longer approve, so take them off open orders
+    // (reassigning any order they were the last approver of).
+    let approvals
+    if (previousCanApprove && !user_update.canApprove) {
+      approvals = await removeApproverFromOpenOrders(user_update._id)
+      if (approvals.failed.length) {
+        console.error(`[po-approvals] could not reassign ${approvals.failed.length} order(s) from ${user_update._id}:`, JSON.stringify(approvals.failed))
+      }
+    }
     const { password: _omit, ...safeUser } = user_update.toObject()
-    res.status(200).json({success:true,message:"user details updated successfully",data:safeUser})
+    res.status(200).json({success:true,message:"user details updated successfully",data:safeUser,...(approvals && { approvals })})
 
   }catch(error){
     console.error("this error originated from users PUT:",error)

@@ -7,11 +7,14 @@ const { LeaveStatus } = require('../constants/leave.constants');
 //   back to On-Site the day after it ends (or when it is cancelled/deleted).
 // WorkStatus is what the purchase-order approver selection reads to skip people on leave.
 //
-// Only statuses the leave system set are undone: someone an admin marked On-Leave by hand,
-// with no leave request behind it, is left alone.
+// Only statuses the leave system set are undone: someone an admin marked On-Leave by hand
+// (WorkStatusSetBy: "admin", set by the users panel) is left alone, even after an earlier
+// leave of theirs has ended.
 
 const ON_LEAVE = 'On-Leave';
 const ON_SITE = 'On-Site';
+const BY_LEAVE = 'leave';
+const NOT_SET_BY_ADMIN = { WorkStatusSetBy: { $ne: 'admin' } };
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 // Leave dates are stored as calendar days at UTC midnight ("2027-03-01" -> 2027-03-01T00:00Z).
@@ -42,7 +45,7 @@ async function syncLeaveWorkStatus(now = new Date()) {
 
   const started = await User.updateMany(
     { _id: { $in: away }, WorkStatus: { $ne: ON_LEAVE } },
-    { $set: { WorkStatus: ON_LEAVE } },
+    { $set: { WorkStatus: ON_LEAVE, WorkStatusSetBy: BY_LEAVE } },
   );
 
   // Back from leave: On-Leave, not away today, and an approved leave of theirs has ended.
@@ -53,8 +56,8 @@ async function syncLeaveWorkStatus(now = new Date()) {
     user: { $nin: away },
   });
   const returned = await User.updateMany(
-    { _id: { $in: ended }, WorkStatus: ON_LEAVE },
-    { $set: { WorkStatus: ON_SITE } },
+    { _id: { $in: ended }, WorkStatus: ON_LEAVE, ...NOT_SET_BY_ADMIN },
+    { $set: { WorkStatus: ON_SITE, WorkStatusSetBy: BY_LEAVE } },
   );
 
   return { onLeave: started.modifiedCount || 0, returned: returned.modifiedCount || 0 };
@@ -69,11 +72,11 @@ async function syncLeaveWorkStatus(now = new Date()) {
 async function syncUserWorkStatus(userId, { released = null, now = new Date() } = {}) {
   const away = await LeaveRequest.exists({ ...coveringToday(now), user: userId });
   if (away) {
-    await User.updateOne({ _id: userId, WorkStatus: { $ne: ON_LEAVE } }, { $set: { WorkStatus: ON_LEAVE } });
+    await User.updateOne({ _id: userId, WorkStatus: { $ne: ON_LEAVE } }, { $set: { WorkStatus: ON_LEAVE, WorkStatusSetBy: BY_LEAVE } });
     return ON_LEAVE;
   }
   if (released && released.status === LeaveStatus.APPROVED && covers(released, now)) {
-    await User.updateOne({ _id: userId, WorkStatus: ON_LEAVE }, { $set: { WorkStatus: ON_SITE } });
+    await User.updateOne({ _id: userId, WorkStatus: ON_LEAVE, ...NOT_SET_BY_ADMIN }, { $set: { WorkStatus: ON_SITE, WorkStatusSetBy: BY_LEAVE } });
     return ON_SITE;
   }
   return null;

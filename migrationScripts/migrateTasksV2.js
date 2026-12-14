@@ -1,5 +1,10 @@
 /**
- * Migrates legacy Task documents: status "Completed" → "Accepted", legacy: true.
+ * Marks legacy Task documents: tasks finished under v1 (status "Completed") get
+ * legacy: true and a completedAt. Their status stays "Completed" on purpose:
+ * v1 clients still filter on it, department stats count both "Completed" and
+ * "Accepted" as done, and scoring ignores legacy tasks (they were never reviewed),
+ * so renaming them to "Accepted" would only break v1 consumers.
+ * Safe to re-run: already-marked tasks are skipped.
  * Dry-run by default. Pass --run to apply.
  *
  * Usage:
@@ -18,9 +23,8 @@ async function run() {
   await mongoose.connect(process.env.MONGO_URI);
   console.log(`Connected. Mode: ${DRY_RUN ? 'DRY RUN' : 'APPLY'}`);
 
-  // Use the raw model so the new required fields don't block the query
-  const candidates = await Task.find({ status: 'Completed' }).lean();
-  console.log(`Found ${candidates.length} Completed task(s) to migrate.`);
+  const candidates = await Task.find({ status: 'Completed', legacy: { $ne: true } }).lean();
+  console.log(`Found ${candidates.length} unmarked Completed task(s).`);
 
   if (candidates.length === 0) {
     console.log('Nothing to do.');
@@ -39,16 +43,14 @@ async function run() {
         { _id: t._id },
         {
           $set: {
-            status:      'Accepted',
             legacy:      true,
             completedAt: t.completedAt || t.updatedAt,
-            acceptedAt:  t.completedAt || t.updatedAt,
           },
         }
       );
-      console.log(`  migrated ${t._id}  "${t.title}"`);
+      console.log(`  marked ${t._id}  "${t.title}"`);
     }
-    console.log(`Done. ${candidates.length} task(s) migrated.`);
+    console.log(`Done. ${candidates.length} task(s) marked legacy.`);
   }
 
   await mongoose.disconnect();

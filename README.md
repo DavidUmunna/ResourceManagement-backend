@@ -247,7 +247,7 @@ Both versions remain available during migration. Deploy the compatibility layer 
 
 ### Orders
 
-`/api/v2/orders` re-exports the canonical v1 order router. This is intentional: create/precheck, idempotency and duplicate protection, approvals, follow-ups, memos, exports, payment receipts, analytics, sharing and deletion all behave exactly like v1. The older unfinished v2 order controller/service draft is not used by this compatibility mount.
+`/api/v2/orders` re-exports the canonical v1 order router. This is intentional: create/precheck, idempotency and duplicate protection, approvals, follow-ups, memos, exports, payment receipts, analytics, sharing and deletion all behave exactly like v1. The older unfinished v2 order controller/service/repository draft has been removed; recover it from git history if the order workflow is ever extracted into a v2 service.
 
 ### Tasks
 

@@ -24,7 +24,7 @@ const {RequestActivity,IncomingRequest,ApprovedRequests } = require("../../contr
 const csrfProtection=csrf({cookie:true})
 const { Document, Packer, Paragraph,AlignmentType,BorderStyle,ImageRun,Table,TableRow,TableBorders, TableCell,HeadingLevel,WidthType } = require('docx');
 const RequestController = require("../../controllers/v1.controllers/RequestController");
-const {ValidatePendingApprovals,GetOverallMonthlyRequests,MonthlyStaffRequest}=require("../../controllers/v1.controllers/RequestController");
+const {GetOverallMonthlyRequests,MonthlyStaffRequest}=require("../../controllers/v1.controllers/RequestController");
 const users_ = require("../../models/users_");
 const poAnalyticsController=require("../../controllers/v1.controllers/RequestsAnalytics");
 const twoFactorVerify = require("../../middlewares/TwoFactorVerify");
@@ -750,7 +750,7 @@ router.post("/precheck/release", auth, async (req, res) => {
  *               message: You submitted an identical purchase order a few minutes ago.
  *               existingOrder: { id: 6afac36325667c482460234e, orderNumber: PO-1794818915942, createdAt: "2026-11-16T08:48:35.947Z" }
  *               inProgress: false
- *       422: { description: IDEMPOTENCY_KEY_REUSED — same key, different content }
+ *       422: { description: "IDEMPOTENCY_KEY_REUSED — same key, different content; or NO_APPROVERS — nobody, not even a global admin, can approve it (no order is created)" }
  */
 router.post("/", auth, async (req, res) => {
   try {
@@ -765,7 +765,7 @@ router.post("/", auth, async (req, res) => {
     const email = User.email;
     const Department = User.Department;
 
-    await ValidatePendingApprovals(new_Request._id);
+    // The approval chain was assigned in createPurchaseOrder, before the order was saved.
 
     const usersToNotify = await user.find({
       $or: [

@@ -1,5 +1,6 @@
 const users=require("../../models/users_")
 const PurchaseOrder = require("../../models/PurchaseOrder")
+const { computeApprovers } = require("../../services/approverRouting.service")
 const {  StaffResponseAlert,MoreInformationAlert } = require("./notification")
 //const requests=require("../models/PurchaseOrder")
 const {getPagination,getPagingData}=require("../../Global_Functions/pagination")
@@ -281,88 +282,21 @@ const GetStaffResponses=async(req,res)=>{
     }
 }
 
-// Function to validate pending approvals for a given request
+// (Re)assign the approval chain of an existing order. New orders get theirs in
+// createPurchaseOrder before they are saved; this is for repairs and backfills.
+// Throws (NO_APPROVERS, missing order/requester, DB errors) instead of hiding failures.
 const ValidatePendingApprovals = async (requestId) => {
-  try {
-      const SecondLevel = ["human_resources", "internal_auditor"];
-      const Managers = ["Waste Management Manager", "Contracts_manager", "Financial_manager", "Environmental_lab_manager","Facility Manager"];    
-    const NewRequest = await PurchaseOrder.findById(requestId).populate("staff");
-    if (!NewRequest) throw new Error("Request not found");
+  const order = await PurchaseOrder.findById(requestId).populate("staff");
+  if (!order) throw new Error("Request not found");
+  if (!order.staff) throw new Error(`Requester of order ${requestId} no longer exists`);
 
-    const allUsers = await users.find().lean();
-
-   const filterApprovers = (department, requestOwnerRole) => {
-  return allUsers.filter(user => {
-
-    // ❌ Exclude request owner
-    if (user._id.toString() === NewRequest.staff._id.toString()) {
-      return false;
-    }
-
-    // ❌ Exclude people on leave
-    if (user.WorkStatus === "On-Leave") {
-      return false;
-    }
-
-    // ❌ Special exclusion rule
-    if (
-      requestOwnerRole === "Waste Management Manager" &&
-      user.role === "Facility Manager"
-    ) {
-      return false;
-    }
-
-    // ✅ Level 1: Department approvers (Managers)
-    const isDepartmentManager =
-      user.canApprove &&
-      user.Department === department &&
-      Managers.includes(user.role);
-
-    // ✅ Level 2: Global/Second-level approvers
-    const isSecondLevel =
-      SecondLevel.includes(user.role)&& user.canApprove;
-
-    return isDepartmentManager || isSecondLevel;
+  const { pendingApprovals, route } = await computeApprovers({
+    requester: order.staff,
+    targetDepartment: order.targetDepartment,
   });
-};
-
-    const requiredApprovers = NewRequest.targetDepartment
-    ? filterApprovers(NewRequest.targetDepartment, NewRequest.staff.role)
-    : filterApprovers(NewRequest.staff.Department, NewRequest.staff.role);
-
-let finalApprovers=requiredApprovers;
-
-if (requiredApprovers.length === 0) {
-  const fallbackApprovers = allUsers.filter(u =>
-    u.canApprove &&
-    u.WorkStatus !== "On-Leave" &&
-    u._id.toString() !== NewRequest.staff._id.toString()
-  );
-
-  if (fallbackApprovers.length === 0) {
-    throw new Error("No available approvers in the system.");
-  }
-
-  finalApprovers = fallbackApprovers;
-}
-
-  NewRequest.PendingApprovals = finalApprovers.map(user => {
-  let level = 1;
-
-  if (SecondLevel.includes(user.role)) {
-    level = 2;
-  }
-
-  return {
-    Reviewer: user._id,
-    Level: level
-  };
-});
-
-    await NewRequest.save();
-  } catch (error) {
-    console.error("Error validating approvers", error);
-  }
+  order.PendingApprovals = pendingApprovals;
+  await order.save();
+  return { pendingApprovals, route };
 };
 
 const UnresolvedOrders = async (req, res) => {

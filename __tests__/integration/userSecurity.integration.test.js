@@ -28,6 +28,7 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret';
 
 const User = require('../../models/users_');
 const Department = require('../../models/Department');
+const PurchaseOrder = require('../../models/PurchaseOrder');
 const usersRoutes = require('../../routes/v1/users');
 const signinRoutes = require('../../routes/v1/signin');
 const departmentRoutes = require('../../routes/v1/Department_route');
@@ -333,5 +334,60 @@ describe('password reset', () => {
     const res = await request(app()).put('/api/users/reset-password').send({ token: resetToken, newPassword: 'brandnew123' });
     expect(res.status).toBe(200);
     expect((await User.findById(staff._id).select('+password').lean()).password).toBe('hashed:brandnew123');
+  });
+});
+
+describe('approval rights and work status on the Users page', () => {
+  const update = (user, body) =>
+    request(app()).put(`/api/users/${user._id}/updateuser`).set('Cookie', login(admin)).send(body);
+  const order = (extra) => PurchaseOrder.create({
+    Title: 'Toner', remarks: 'needed', staff: staff._id, email: staff.email, Department: 'Procurement_department',
+    orderNumber: `PO-${Math.random()}`, ...extra,
+  });
+  const reviewers = async (o) => (await PurchaseOrder.findById(o._id).lean()).PendingApprovals.map((p) => String(p.Reviewer)).sort();
+
+  beforeEach(() => PurchaseOrder.deleteMany({}));
+
+  it('unticking "can approve" is actually saved', async () => {
+    await User.updateOne({ _id: head._id }, { canApprove: true });
+
+    const res = await update(head, { canApprove: false });
+
+    expect(res.status).toBe(200);
+    expect((await User.findById(head._id).lean()).canApprove).toBe(false);
+  });
+
+  it('takes a former approver off open orders, reassigning any they were the last approver of', async () => {
+    await User.updateMany({ _id: { $in: [head._id, admin._id] } }, { canApprove: true });
+    const shared = await order({ PendingApprovals: [{ Reviewer: head._id, Level: 1 }, { Reviewer: admin._id, Level: 1 }] });
+    const onlyThem = await order({ PendingApprovals: [{ Reviewer: head._id, Level: 1 }] });
+    const finished = await order({ status: 'Approved', PendingApprovals: [{ Reviewer: head._id, Level: 1 }] });
+
+    const res = await update(head, { canApprove: false });
+
+    expect(res.body.approvals).toEqual({ removed: 1, reassigned: 1, failed: [] });
+    expect(await reviewers(shared)).toEqual([String(admin._id)]);
+    expect(await reviewers(onlyThem)).toEqual([String(admin._id)]); // global admin, last resort
+    expect(await reviewers(finished)).toEqual([String(head._id)]); // closed orders are history
+  });
+
+  it('never empties an order\'s chain when nobody else can approve it', async () => {
+    await User.updateOne({ _id: head._id }, { canApprove: true });
+    const onlyThem = await order({ PendingApprovals: [{ Reviewer: head._id, Level: 1 }] });
+
+    const res = await update(head, { canApprove: false });
+
+    expect(res.body.approvals.failed).toHaveLength(1);
+    expect(await reviewers(onlyThem)).toEqual([String(head._id)]);
+  });
+
+  it('marks a work status as set by an admin only when it actually changes', async () => {
+    await User.updateOne({ _id: staff._id }, { WorkStatus: 'On-Leave', WorkStatusSetBy: 'leave' });
+
+    await update(staff, { WorkStatus: 'On-Leave', name: 'Staff One' }); // panel resends the whole form
+    expect((await User.findById(staff._id).lean()).WorkStatusSetBy).toBe('leave');
+
+    await update(staff, { WorkStatus: 'Remote' });
+    expect(await User.findById(staff._id).lean()).toMatchObject({ WorkStatus: 'Remote', WorkStatusSetBy: 'admin' });
   });
 });

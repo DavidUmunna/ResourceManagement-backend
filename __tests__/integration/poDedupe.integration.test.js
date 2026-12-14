@@ -33,6 +33,13 @@ jest.mock('../../middlewares/TwoFactorVerify', () => (_req, _res, next) => next(
 jest.mock('../../Global_Functions/firebasePushNotification', () => ({
   sendPushNotification: jest.fn().mockResolvedValue(),
 }));
+// Approval routing is covered by its own tests; here every order gets one approver.
+jest.mock('../../services/approverRouting.service', () => ({
+  computeApprovers: jest.fn(async () => ({
+    pendingApprovals: [{ Reviewer: new (require('mongoose').Types.ObjectId)(), Level: 1 }],
+    route: 'department',
+  })),
+}));
 jest.mock('../../controllers/v1.controllers/RequestController', () => ({
   ValidatePendingApprovals:  jest.fn().mockResolvedValue(),
   GetOverallMonthlyRequests: jest.fn((_q, r) => r.json([])),

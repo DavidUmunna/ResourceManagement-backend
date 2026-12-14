@@ -106,6 +106,26 @@ describe('daily sweep', () => {
     expect(await statusOf(remote)).toBe('Remote');
   });
 
+  it('leaves an admin\'s On-Leave alone even when an earlier leave of theirs has ended', async () => {
+    const manual = await makeUser('On-Leave', { WorkStatusSetBy: 'admin' });
+    await leave(manual, day(1, 10), day(1, 12)); // approved leave back in January
+
+    await syncLeaveWorkStatus(at(3, 3));
+
+    expect(await statusOf(manual)).toBe('On-Leave');
+  });
+
+  it('still brings back someone the leave system put On-Leave', async () => {
+    const u = await makeUser();
+    await leave(u, day(3, 1), day(3, 2));
+
+    await syncLeaveWorkStatus(at(3, 1));
+    expect(await User.findById(u._id).lean()).toMatchObject({ WorkStatus: 'On-Leave', WorkStatusSetBy: 'leave' });
+
+    await syncLeaveWorkStatus(at(3, 3));
+    expect(await statusOf(u)).toBe('On-Site');
+  });
+
   it('keeps someone On-Leave when one leave ends and the next has already started', async () => {
     const ada = await makeUser('On-Leave');
     await leave(ada, day(2, 22), day(3, 2));

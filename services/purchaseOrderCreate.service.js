@@ -19,6 +19,7 @@ const User = require("../models/users_");
 const dedupe = require("./orderDedupe.service");
 const { discardUnusedAttachment } = require("./attachmentCleanup.service");
 const auditRepository = require("../repositories/audit.repository");
+const { computeApprovers } = require("./approverRouting.service");
 
 const MAX_ORDER_NUMBER_RETRIES = 3;
 
@@ -68,6 +69,48 @@ function readRequest(req, { requireKey = false } = {}) {
 }
 
 const replayResult = (order) => result(200, { success: true, replayed: true, newOrder: order });
+
+const noApproversResult = () =>
+  result(422, {
+    code: "NO_APPROVERS",
+    message: "No one is available to approve this request. Please contact an administrator.",
+  });
+
+/**
+ * Orders created before approvals were assigned at save time can exist with an
+ * empty approval chain. When a retry finds one that nobody has acted on yet,
+ * assign its approvers now. Best-effort for NO_APPROVERS (the order already
+ * exists); other errors propagate so the client retries.
+ */
+async function ensureApprovers(order) {
+  const untouched = order.status === "Pending"
+    && !(order.PendingApprovals || []).length
+    && !(order.Approvals || []).length;
+  if (!untouched) return order;
+
+  const requester = await User.findById(order.staff).select("_id role Department");
+  if (!requester) return order;
+  try {
+    const { pendingApprovals, route } = await computeApprovers({ requester, targetDepartment: order.targetDepartment });
+    // Only fill an empty chain, in case a concurrent request already did.
+    await PurchaseOrder.updateOne(
+      { _id: order._id, PendingApprovals: { $size: 0 } },
+      { $set: { PendingApprovals: pendingApprovals } }
+    );
+    console.warn(`[po-approvals] assigned missing approvers to ${order._id} on replay (route: ${route})`);
+    return (await PurchaseOrder.findById(order._id)) || order;
+  } catch (err) {
+    if (err.code !== "NO_APPROVERS") throw err;
+    console.error(`[po-approvals] order ${order._id} still has no approvers: nobody is available`);
+    return order;
+  }
+}
+
+/** A replay of the same attempt (fixing a missing approval chain), or a reused key. */
+async function replayOrReused(existing, fingerprint) {
+  if (existing.submissionFingerprint !== fingerprint) return keyReusedResult();
+  return replayResult(await ensureApprovers(existing));
+}
 
 const keyReusedResult = () =>
   result(422, {
@@ -153,9 +196,7 @@ async function precheckPurchaseOrder(req) {
   const { staffId, key, fingerprint, confirm } = ctx;
 
   const existing = await findByKey(key, staffId);
-  if (existing) {
-    return existing.submissionFingerprint === fingerprint ? replayResult(existing) : keyReusedResult();
-  }
+  if (existing) return replayOrReused(existing, fingerprint);
 
   // The user already confirmed a duplicate: nothing to reserve.
   if (confirm) return result(200, { ok: true });
@@ -164,7 +205,7 @@ async function precheckPurchaseOrder(req) {
   if (claim.sameAttemptCreated) {
     const created = await findByKey(key, staffId);
     if (!created) return conflictResult(null);
-    return created.submissionFingerprint === fingerprint ? replayResult(created) : keyReusedResult();
+    return replayOrReused(created, fingerprint);
   }
   if (claim.conflict) {
     logConflict("precheck conflict", staffId, fingerprint, claim.conflict.body);
@@ -233,12 +274,36 @@ async function createPurchaseOrder(req) {
     if (fileRefs && String(fileRefs) !== String(existingOrder.fileRefs)) {
       await discardUnusedAttachment(fileRefs, staffId);
     }
-    return existingOrder.submissionFingerprint === fingerprint ? replayResult(existingOrder) : keyReusedResult();
+    return replayOrReused(existingOrder, fingerprint);
   };
 
   // 4. Idempotent replay of the same submission attempt.
   const replay = await findByKey(key, staffId);
   if (replay) return replayOf(replay);
+
+  // 4b. Approval chain, worked out before anything is saved so an order never
+  // exists without one. Nobody available -> refuse; DB errors -> fail the request.
+  let approval;
+  try {
+    approval = await computeApprovers({ requester, targetDepartment: body.targetDepartment });
+  } catch (err) {
+    await discardUnusedAttachment(fileRefs, staffId);
+    if (err.code === "NO_APPROVERS") {
+      console.error(`[po-approvals] refused order from ${staffId}: nobody is available to approve`);
+      // Free this attempt's precheck reservation so a later resubmission isn't
+      // blocked as "being submitted right now".
+      if (key) {
+        await dedupe.releaseReservation(staffId, key).catch((e) =>
+          console.error("Failed to release PO precheck reservation:", e.message)
+        );
+      }
+      return noApproversResult();
+    }
+    throw err;
+  }
+  if (approval.route !== "department") {
+    console.warn(`[po-approvals] order from ${staffId} routed to ${approval.route} approvers (no department approver available)`);
+  }
 
   // 5. Content lock, or a confirmed override.
   let lockToken = null;
@@ -281,6 +346,7 @@ async function createPurchaseOrder(req) {
     targetDepartment: body.targetDepartment,
     isMaintenance: !!body.isMaintenance,
     ...(body.isMaintenance && { assetCategory: body.assetCategory, assetSubCategory: body.assetSubCategory }),
+    PendingApprovals: approval.pendingApprovals,
     submissionFingerprint: fingerprint,
     ...(key && { idempotencyKey: key }),
     ...(duplicateOverride && { duplicateOverride }),

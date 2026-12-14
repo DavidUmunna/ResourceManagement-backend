@@ -19,6 +19,9 @@ const UserSchema = new Schema({
       default: false
     },
   WorkStatus:{type:String,enum:["On-Site","On-Leave","Remote"],default:"On-Site"},
+  // Who last changed WorkStatus: "leave" (the approved-leave sync) or "admin" (the users panel).
+  // The sync only undoes statuses it set itself, so an admin's manual On-Leave sticks.
+  WorkStatusSetBy:{type:String,enum:["leave","admin"],default:null},
   // Staff grade for leave (MANAGER | ASSISTANT_MANAGER | SENIOR | JUNIOR). Decides annual leave.
   // Unset until HR assigns it; annual leave can't be requested without it.
   leaveCategory:{type:String,enum:[...LEAVE_CATEGORIES,null],default:null},
