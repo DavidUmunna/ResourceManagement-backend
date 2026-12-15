@@ -6,6 +6,7 @@ const validator = new LeaveValidator();
 
 const ERROR_MAP = {
   USER_NOT_FOUND: [404, 'User not found'],
+  EMPLOYEE_ID_TAKEN: [409, 'That employee ID is already used by someone else'],
   NOT_FOUND: [404, 'Leave request not found'],
   FORBIDDEN: [403, 'Access denied'],
   INSUFFICIENT_BALANCE: [400, 'Insufficient leave balance for the requested period'],
@@ -41,11 +42,26 @@ function handleError(res, error, context) {
 
 exports.createRequest = async (req, res) => {
   try {
-    const validation = validator.validateRequest({ ...req.body, applicantId: req.user.userId });
+    // Admins and HR may file for someone else (e.g. staff without an app login) and key in
+    // paper forms already signed by supervisor, HOD and MD (paperForm: true).
+    const applicantId = req.body.applicantId || req.user.userId;
+    const forSomeoneElse = String(applicantId) !== String(req.user.userId);
+    const paperForm = req.body.paperForm === true || req.body.paperForm === 'true';
+    if ((forSomeoneElse || paperForm) && !leaveService.canManageRecords(req.user)) {
+      return handleError(res, new Error('FORBIDDEN'), 'createRequest');
+    }
+    if (forSomeoneElse && !require('mongoose').isValidObjectId(applicantId)) {
+      return res.status(400).json({ success: false, errors: ['Employee is not valid'] });
+    }
+
+    const validation = validator.validateRequest({ ...req.body, applicantId });
     if (!validation.isValid) {
       return res.status(400).json({ success: false, errors: validation.errors });
     }
-    const result = await leaveService.createRequest(req.user.userId, req.body);
+    const result = await leaveService.createRequest(applicantId, req.body, {
+      enteredBy: forSomeoneElse || paperForm ? req.user.userId : null,
+      paperForm,
+    });
     return res.status(201).json({ success: true, data: await leaveService.withApprovers(result.data) });
   } catch (error) {
     return handleError(res, error, 'createRequest');

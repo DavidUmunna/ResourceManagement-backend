@@ -1,4 +1,5 @@
 const { Router } = require("express");
+const { SUPER_ADMIN_ROLES, isSuperAdmin } = require("../../constants/access.constants");
 const mongoose = require("mongoose");
 const PurchaseOrder = require("../../models/PurchaseOrder");
 const AssetExpenditure = require("../../models/AssetExpenditure");
@@ -363,7 +364,7 @@ router.get("/accounts", auth,async (req, res) => {
 
       
       
-      const global=[ "procurement_officer","human_resources","internal_auditor","global_admin"]
+      const global=[ "procurement_officer","human_resources","internal_auditor",...SUPER_ADMIN_ROLES]
       //const isAdmin= req.user.role==="admin"
       const orders=await PurchaseOrder.find().populate("staff",  "-password -__v -role -canApprove -NotificationToken ").populate("products","name quantity price")
       .populate("PendingApprovals").populate("EditedBy")
@@ -557,7 +558,7 @@ router.get("/:id", auth,async (req, res) => {
        const { page, limit, skip } = getPagination(req);
       //const isAdmin= req.user.role==="admin"
 
-      const global=[ "procurement_officer","human_resources","internal_auditor","global_admin","admin"]
+      const global=[ "procurement_officer","human_resources","internal_auditor",...SUPER_ADMIN_ROLES,"admin"]
     if (!id) {
       return res.status(400).json({ error: "Email is required" });
     }
@@ -1320,7 +1321,7 @@ router.put("/:id/deescalate", auth, async (req, res) => {
 
 // ── Payment receipt recording ───────────────────────────────────────────────
 
-const PAYMENT_ROLES = ['Accountant', 'global_admin'];
+const PAYMENT_ROLES = ['Accountant', ...SUPER_ADMIN_ROLES];
 const PAYMENT_DEPTS = ['accounts_dep', 'Accounts'];
 
 router.post("/:id/pay/record", auth, async (req, res) => {
@@ -1774,7 +1775,7 @@ router.delete("/:id", auth, async (req, res) => {
     const { userId, role, Department } = req.user;
     const isOwner   = order.staff?._id?.toString() === userId?.toString();
     const isManager = MANAGER_ROLES.includes(role);
-    const isAdmin   = role === "global_admin";
+    const isAdmin   = isSuperAdmin(role);
 
     if (!isOwner && !isManager && !isAdmin) {
       return res.status(403).json({ message: "You are not authorised to delete this order." });
@@ -1810,11 +1811,11 @@ router.delete("/:id", auth, async (req, res) => {
   }
 });
 
-// Delete all orders — global_admin only
+// Delete all orders — global admins and Directors only
 router.delete("/", auth, async (req, res) => {
   try {
-    if (req.user.role !== "global_admin") {
-      return res.status(403).json({ message: "Only global admins can perform a bulk delete." });
+    if (!isSuperAdmin(req.user.role)) {
+      return res.status(403).json({ message: "Only global admins and Directors can perform a bulk delete." });
     }
     await PurchaseOrder.deleteMany({});
     res.json({ message: "All orders deleted successfully" });

@@ -1,4 +1,5 @@
 const Activity = require('../../models/Activity');
+const { isSuperAdmin } = require("../../constants/access.constants");
 const express=require('express')
 const auth=require('../../middlewares/check-auth')
 const { getPagination, getPagingData } = require('../../Global_Functions/pagination');
@@ -58,7 +59,7 @@ router.delete("/:id",auth,async(req,res)=>{
     const {id}=req.params
     console.log("activity id",id)
 
-    if(role!="global_admin"){
+    if(!isSuperAdmin(role)){
       return res.status(403).json({success:false,message:"you are not Authorized"})
     }
 

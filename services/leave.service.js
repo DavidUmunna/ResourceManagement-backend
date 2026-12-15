@@ -128,7 +128,8 @@ async function authorityAt(currentUser, request) {
   let own = false;
   if (stage === ApprovalStage.SUPERVISOR) own = sameId(request.supervisor, currentUser.userId);
   else if (stage === ApprovalStage.HOD) {
-    own = sameId(await leaveRepository.departmentHeadOf(request.user.Department), currentUser.userId);
+    const { ids } = await leaveRepository.hodApproversFor(request.user.Department);
+    own = ids.some((id) => sameId(id, currentUser.userId));
   } else if (stage === ApprovalStage.MD) own = MD_ROLES.includes(currentUser.role);
   else if (stage === ApprovalStage.HR) own = HR_ROLES.includes(currentUser.role);
 
@@ -152,9 +153,17 @@ async function nextStage(request, fromStage, signatures) {
 
   for (const stage of APPROVAL_STAGES.slice(APPROVAL_STAGES.indexOf(fromStage) + 1)) {
     if (stage === ApprovalStage.HOD) {
-      const head = await leaveRepository.departmentHeadOf(request.user.Department);
-      if (head && sameId(head, request.user)) { skip(stage, 'Applicant is the head of department'); continue; }
-      if (head && signedBy(head)) { skip(stage, 'Head of department already signed'); continue; }
+      // The head, or with no head set the department's managers (see hodApproversFor)
+      const { ids, viaHead } = await leaveRepository.hodApproversFor(request.user.Department);
+      const others = ids.filter((id) => !sameId(id, request.user));
+      if (ids.length && !others.length) {
+        skip(stage, viaHead ? 'Applicant is the head of department' : "Applicant is the department's manager");
+        continue;
+      }
+      if (ids.some(signedBy)) {
+        skip(stage, viaHead ? 'Head of department already signed' : 'A department manager already signed');
+        continue;
+      }
     } else if (stage === ApprovalStage.MD) {
       if (MD_ROLES.includes(request.user.role)) { skip(stage, 'Applicant is a Director'); continue; }
       const signerIds = signers.map((a) => a.by);
@@ -181,7 +190,15 @@ async function signature(currentUser, stage, decision, comment, onBehalf) {
   };
 }
 
-exports.createRequest = async (userId, payload) => {
+/**
+ * @param userId   the applicant
+ * @param payload  the LF 01 form fields
+ * @param options  enteredBy: the admin/HR filing it for someone else;
+ *                 paperForm: a form already signed on paper by supervisor, HOD and MD. It is
+ *                 recorded as approved up to HR (who confirms it in the app); an allowance
+ *                 overrun is flagged instead of refused, since the form was already signed.
+ */
+exports.createRequest = async (userId, payload, { enteredBy = null, paperForm = false } = {}) => {
   const user = await User.findById(userId);
   if (!user) throw new Error('USER_NOT_FOUND');
 
@@ -202,8 +219,15 @@ exports.createRequest = async (userId, payload) => {
   const year = start.getFullYear();
   const balanceType = balanceTypeFor(payload.leaveType);
 
+  let overAllowance = false;
   if (balanceType !== LeaveType.UNPAID) {
-    await assertAllowance(userId, year, balanceType, daysRequested);
+    try {
+      await assertAllowance(userId, year, balanceType, daysRequested);
+    } catch (err) {
+      // Over the allowance, in total or in one go. A category that isn't set still stops it.
+      if (!paperForm || !['INSUFFICIENT_BALANCE', 'EXCEEDS_POLICY'].includes(err.message)) throw err;
+      overAllowance = true;
+    }
   }
 
   // The figures printed on the form, as they stood when the employee applied
@@ -220,13 +244,20 @@ exports.createRequest = async (userId, payload) => {
   const noticeCutoff = new Date();
   noticeCutoff.setHours(0, 0, 0, 0);
   noticeCutoff.setDate(noticeCutoff.getDate() + NOTICE_DAYS);
-  const shortNotice = NOTICE_LEAVE_TYPES.includes(payload.leaveType) && start < noticeCutoff;
+  const shortNotice = !paperForm && NOTICE_LEAVE_TYPES.includes(payload.leaveType) && start < noticeCutoff;
 
   // No supervisor named: the supervisor step is recorded as skipped and the request starts at
   // the next step that applies (normally the head of department; HOD/MD skips work as usual).
   let stage = ApprovalStage.SUPERVISOR;
   let approvals = [];
-  if (!payload.supervisor) {
+  if (paperForm) {
+    // Signed on paper: every step before HR is recorded as approved by the person who keyed it in.
+    const entered = await signature({ userId: enteredBy }, null, ApprovalDecision.APPROVED, 'Approved on paper form', true);
+    approvals = APPROVAL_STAGES
+      .filter((s) => s !== ApprovalStage.HR)
+      .map((s) => ({ ...entered, stage: s }));
+    stage = ApprovalStage.HR;
+  } else if (!payload.supervisor) {
     const next = await nextStage({ user }, ApprovalStage.SUPERVISOR, []);
     stage = next.stage;
     approvals = [
@@ -250,6 +281,9 @@ exports.createRequest = async (userId, payload) => {
     snapshot,
     stage,
     approvals,
+    enteredBy: enteredBy || null,
+    paperForm,
+    overAllowance,
   });
 
   return { data: request };
@@ -258,10 +292,13 @@ exports.createRequest = async (userId, payload) => {
 // Filter for the requests `currentUser` can decide right now
 async function awaitingFilter(currentUser) {
   const base = { status: LeaveStatus.PENDING, user: { $ne: currentUser.userId } };
-  if (isAdmin(currentUser)) return base;
+  // Admins see every pending request here. Directors have the same rights (they can still sign
+  // any step from Leave Administration), but their To Approve list holds only what waits for
+  // them: the MD step, plus any supervisor / head of department step that is theirs.
+  if (isAdmin(currentUser) && !MD_ROLES.includes(currentUser.role)) return base;
 
   const or = [{ stage: ApprovalStage.SUPERVISOR, supervisor: currentUser.userId }];
-  const members = await leaveRepository.membersOfDepartmentsHeadedBy(currentUser.userId);
+  const members = await leaveRepository.hodMembersFor(currentUser.userId);
   if (members.length) or.push({ stage: ApprovalStage.HOD, user: { $in: members, $ne: currentUser.userId } });
   if (MD_ROLES.includes(currentUser.role)) or.push({ stage: ApprovalStage.MD });
   if (HR_ROLES.includes(currentUser.role)) or.push({ stage: ApprovalStage.HR }, { stage: null });
@@ -334,26 +371,28 @@ exports.withApprovers = async (data) => {
   const plain = list.map((r) => (r && typeof r.toJSON === 'function' ? r.toJSON() : r));
   const pending = plain.filter((r) => r && r.status === LeaveStatus.PENDING);
 
-  let heads = {};
+  const heads = {}; // { [department]: names who sign the HOD step }
   let directors = [];
   let hr = [];
   if (pending.length) {
-    [heads, directors, hr] = await Promise.all([
-      leaveRepository.departmentHeadNames(pending.map((r) => r.user?.Department)),
+    const departments = [...new Set(pending.map((r) => r.user?.Department).filter(Boolean))];
+    let hods;
+    [hods, directors, hr] = await Promise.all([
+      Promise.all(departments.map((d) => leaveRepository.hodApproversFor(d))),
       leaveRepository.namesWithRoles(MD_ROLES),
       leaveRepository.namesWithRoles(HR_ROLES),
     ]);
+    departments.forEach((d, i) => { heads[d] = hods[i].names; });
   }
 
   const out = plain.map((r) => {
     if (!r) return r;
     if (r.status !== LeaveStatus.PENDING) return { ...r, approvers: null };
-    const head = heads[r.user?.Department];
     return {
       ...r,
       approvers: {
         [ApprovalStage.SUPERVISOR]: r.supervisor?.name ? [r.supervisor.name] : [],
-        [ApprovalStage.HOD]: head ? [head] : [],
+        [ApprovalStage.HOD]: heads[r.user?.Department] || [],
         [ApprovalStage.MD]: directors,
         [ApprovalStage.HR]: hr,
       },
@@ -397,7 +436,8 @@ exports.approveRequest = async (currentUser, requestId, comment) => {
 
   // Re-check: the entitlement may have dropped (category change, policy edit) since the
   // request was made. Other pending requests aren't counted — this one goes first.
-  if (balanceType !== LeaveType.UNPAID) {
+  // A paper form was already signed, so it is recorded even over the allowance (it is flagged).
+  if (balanceType !== LeaveType.UNPAID && !request.paperForm) {
     await assertAllowance(userId, year, balanceType, request.daysRequested, { countPending: false });
   } else {
     await leaveRepository.getOrCreateBalance(userId, year);
@@ -418,7 +458,7 @@ exports.approveRequest = async (currentUser, requestId, comment) => {
   if (!updated) throw new Error('NOT_PENDING');
 
   const counted = await leaveRepository.incrementTaken(userId, year, balanceType, request.daysRequested, {
-    capAtEntitlement: balanceType !== LeaveType.UNPAID,
+    capAtEntitlement: balanceType !== LeaveType.UNPAID && !request.paperForm,
   });
   if (!counted) {
     // Another approval used up the balance in the meantime: put this request back.
@@ -572,7 +612,18 @@ exports.setCarriedOver = async (currentUser, targetUserId, leaveType, days) => {
 // Staff ID, date of joining and position, as printed on the form.
 exports.updateEmployeeDetails = async (currentUser, targetUserId, fields) => {
   if (!canManageRecords(currentUser)) throw new Error('FORBIDDEN');
-  const user = await leaveRepository.setEmployeeDetails(targetUserId, fields);
+  // Checked here as well as by the unique index: the index can't be built while old
+  // hand-typed duplicates remain (see seedEmployeeIds), and then only this check stops more.
+  if (fields.employeeId && await User.exists({ employeeId: fields.employeeId, _id: { $ne: targetUserId } })) {
+    throw new Error('EMPLOYEE_ID_TAKEN');
+  }
+  let user;
+  try {
+    user = await leaveRepository.setEmployeeDetails(targetUserId, fields);
+  } catch (err) {
+    if (err.code === 11000 && err.keyPattern?.employeeId) throw new Error('EMPLOYEE_ID_TAKEN');
+    throw err;
+  }
   if (!user) throw new Error('USER_NOT_FOUND');
   return { data: user };
 };
@@ -860,3 +911,6 @@ exports.exportRequests = async (currentUser, query = {}) => {
 
   return workbook;
 };
+
+// Admins and HR keep the leave records: they may file leave for others and key in paper forms.
+exports.canManageRecords = canManageRecords;

@@ -49,6 +49,12 @@ const LeaveRequestSchema = new Schema(
     declaredAt: { type: Date, default: null },
     // Planned leave given less than 2 weeks' notice (flag for approvers; not a block)
     shortNotice: { type: Boolean, default: false },
+    // Filed by an admin/HR for someone else (e.g. staff without an app login); null = self
+    enteredBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    // A paper LF 01 form already signed by supervisor/HOD/MD, keyed in for HR to confirm
+    paperForm: { type: Boolean, default: false },
+    // Paper form for more days than the allowance left: recorded anyway, flagged for HR
+    overAllowance: { type: Boolean, default: false },
     // Figures shown on the form at the moment it was submitted
     snapshot: {
       entitlement: { type: Number, default: null },

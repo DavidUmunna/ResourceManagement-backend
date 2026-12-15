@@ -9,7 +9,9 @@ const Department   = require('../models/Department');
 const { headedDepartmentIds } = require('./departmentAccess');
 const { taskComponent, scorecard, band } = require('./scoring.service');
 
-const HR_ROLES = ['admin', 'global_admin', 'human_resources'];
+const { SUPER_ADMIN_ROLES } = require('../constants/access.constants');
+
+const HR_ROLES = ['admin', ...SUPER_ADMIN_ROLES, 'human_resources'];
 function isHR(user) { return HR_ROLES.includes(user.role); }
 
 async function assertUserPerformanceAccess(currentUser, targetUserId) {

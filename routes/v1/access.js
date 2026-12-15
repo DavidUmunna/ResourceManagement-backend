@@ -10,11 +10,15 @@ router.get("/", auth, async (req, res) => {
 
     // isHeadOfDepartment lets the frontend open the department page to heads
     // who don't hold an admin role. The department routes re-check this server-side.
-    const isHeadOfDepartment = await isHeadOfAnyDepartment(req.user?.userId);
+    // employeeId isn't in the session; read it so the dashboard can show it
+    const [isHeadOfDepartment, me] = await Promise.all([
+      isHeadOfAnyDepartment(req.user?.userId),
+      user_.findById(req.user?.userId).select("employeeId").lean().catch(() => null),
+    ]);
     return res.status(200).json({
       authenticated: true,
       message: "You have access to this protected route",
-      user: {...req.user, isHeadOfDepartment}
+      user: {...req.user, isHeadOfDepartment, employeeId: me?.employeeId || ""}
     });
   }catch(error){
     console.error("access route",error)

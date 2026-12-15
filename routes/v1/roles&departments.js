@@ -2,6 +2,7 @@ const express=require("express")
 const auth=require("../../middlewares/check-auth");
 const monitorLogger = require("../../middlewares/monitorLogger");
 const { DEPARTMENT_ADMIN_ROLES } = require("../../constants/department.constants");
+const { SUPER_ADMIN_ROLES } = require("../../constants/access.constants");
 const router=express.Router()
 
 router.post("/",auth,monitorLogger,async(req,res)=>{
@@ -12,10 +13,10 @@ router.post("/",auth,monitorLogger,async(req,res)=>{
        
         if (item.ADMIN_ROLES_ASSET_MANAGEMENT){
                 
-            rbac_object["ADMIN_ROLES_ASSET_MANAGEMENT"]=['global_admin','human_resources','internal_auditor',"financial_manager"]
+            rbac_object["ADMIN_ROLES_ASSET_MANAGEMENT"]=[...SUPER_ADMIN_ROLES,'human_resources','internal_auditor',"financial_manager"]
         }
         if(item.ADMIN_ROLES_DASHBOARD){
-            rbac_object["ADMIN_ROLES_DASHBOARD"]=["procurement_officer", "human_resources", "internal_auditor", "global_admin","lab_supervisor",
+            rbac_object["ADMIN_ROLES_DASHBOARD"]=["procurement_officer", "human_resources", "internal_auditor", ...SUPER_ADMIN_ROLES,"lab_supervisor",
            "Financial_manager","Waste Management Manager","Accountant","Waste Management Supervisor","Environmental_lab_manager","PVT_manager","Logistics Manager",
            "QHSE Coordinator","Contracts_manager","Engineering_manager"];
     
@@ -35,7 +36,7 @@ router.post("/",auth,monitorLogger,async(req,res)=>{
                 "Contracts_manager","Engineering_manager","Facility Manager"]
                 
         }if(item.ADMIN_ROLES_GENERAL){
-                rbac_object["ADMIN_ROLES_GENERAL"]=["procurement_officer", "human_resources", "internal_auditor", "global_admin","admin","lab_supervisor",
+                rbac_object["ADMIN_ROLES_GENERAL"]=["procurement_officer", "human_resources", "internal_auditor", ...SUPER_ADMIN_ROLES,"admin","lab_supervisor",
                     "Financial_manager","Waste Management Manager","Accountant","Waste Management Supervisor","Environmental_lab_manager","PVT_manager","Logistics Manager",
                     "QHSE Coordinator","Contracts_manager","Engineering_manager","admin","Facility Manager"];
         if (item.PROTECTED_USERS){
@@ -47,14 +48,14 @@ router.post("/",auth,monitorLogger,async(req,res)=>{
         }if (item.ADMIN_ROLES_DEPARTMENT){
                 rbac_object["ADMIN_ROLES_DEPARTMENT"]=DEPARTMENT_ADMIN_ROLES
         }if(item.DELETIONROLES){
-            rbac_object["DELETIONROLES"]=["global_admin","human_resources"]
+            rbac_object["DELETIONROLES"]=[...SUPER_ADMIN_ROLES,"human_resources"]
         }
 
         if (item.APPROVALS_LIST){
             rbac_object["APPROVALS_LIST"]=["accounts_dep"]
         }
         if(item.EDITING_ROLES){
-            rbac_object["EDITING_ROLES"]=["procurement_officer","global_admin","human_resources"]
+            rbac_object["EDITING_ROLES"]=["procurement_officer",...SUPER_ADMIN_ROLES,"human_resources"]
         }
         if (item.ALLROLES){
             rbac_object["ALL_ROLES"]=["procurement_officer", "human_resources", "internal_auditor", "global_admin","admin",
@@ -70,14 +71,14 @@ router.post("/",auth,monitorLogger,async(req,res)=>{
             }
         }
         if (item.LEAVE_SUMMARY_ROLES){
-            rbac_object["LEAVE_SUMMARY_ROLES"]=["Director","global_admin"]
+            rbac_object["LEAVE_SUMMARY_ROLES"]=[...SUPER_ADMIN_ROLES,"human_resources"]
         }
         if (item.LEAVE_ADMIN_ROLES){
             // HR runs leave records from the admin panel too (what they may do there is checked per action)
-            rbac_object["LEAVE_ADMIN_ROLES"]=["admin","global_admin","human_resources"]
+            rbac_object["LEAVE_ADMIN_ROLES"]=["admin",...SUPER_ADMIN_ROLES,"human_resources"]
         }
         if (item.FEEDBACK_ADMIN_ROLES){
-            rbac_object["FEEDBACK_ADMIN_ROLES"]=["global_admin"]
+            rbac_object["FEEDBACK_ADMIN_ROLES"]=[...SUPER_ADMIN_ROLES]
         }
        
         

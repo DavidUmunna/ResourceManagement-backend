@@ -38,7 +38,9 @@ router.post('/login', loginRateLimiter, async (req, res) => {
     // password is select:false on the model, so ask for it explicitly here
     const user_data = await AdminUser.findOne({ email: username }, '+password').lean();
 
-    if (!user_data || !(await bcrypt.compare(password, user_data.password))) {
+    // Staff without an app login have no password and can never sign in
+    if (!user_data || user_data.hasLogin === false || !user_data.password ||
+        typeof password !== 'string' || !(await bcrypt.compare(password, user_data.password))) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
@@ -54,6 +56,7 @@ router.post('/login', loginRateLimiter, async (req, res) => {
         WorkStatus: user_data.WorkStatus,
         canApprove: user_data.canApprove,
         Department: user_data.Department,
+        employeeId: user_data.employeeId || '',
         createdAt:user_data.createdAt
       }),
       'EX',
@@ -80,6 +83,7 @@ router.post('/login', loginRateLimiter, async (req, res) => {
         WorkStatus: user_data.WorkStatus,
         canApprove: user_data.canApprove,
         Department: user_data.Department,
+        employeeId: user_data.employeeId || '',
         createdAt:user_data.createdAt,
         leaveBalance: leaveBalance.toObject({ virtuals: true })
        } });

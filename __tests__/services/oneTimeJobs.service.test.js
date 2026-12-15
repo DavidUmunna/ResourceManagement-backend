@@ -7,7 +7,7 @@ const OneTimeJob = require('../../models/OneTimeJob');
 const PurchaseOrder = require('../../models/PurchaseOrder');
 const User = require('../../models/users_');
 const { runOnce, STALE_AFTER_MS } = require('../../services/oneTimeJobs.service');
-const { repairApprovalChainsOnce, REPAIR_APPROVALS_JOB } = require('../../services/startupSeeds.service');
+const { repairApprovalChainsOnce, REPAIR_APPROVALS_JOB, allowUsersWithoutEmailOnce } = require('../../services/startupSeeds.service');
 
 let mongo;
 
@@ -88,5 +88,23 @@ describe('one-time startup repair of orders without an approval chain', () => {
 
     log.mockRestore();
     err.mockRestore();
+  });
+});
+
+describe('one-time startup fix of the users email index', () => {
+  it('replaces the old plain unique index so several staff can have no email', async () => {
+    // An existing database: users.email unique for every document, as before
+    await User.createCollection().catch(() => {});
+    await User.collection.dropIndexes().catch(() => {});
+    await User.collection.createIndex({ email: 1 }, { unique: true, name: 'email_1' });
+    await User.collection.insertOne({ name: 'No email 1', hasLogin: false });
+    await expect(User.collection.insertOne({ name: 'No email 2', hasLogin: false })).rejects.toMatchObject({ code: 11000 });
+
+    expect(await allowUsersWithoutEmailOnce()).toBe('email index now allows staff without an email');
+
+    await User.collection.insertOne({ name: 'No email 2', hasLogin: false });
+    await User.collection.insertOne({ name: 'A', email: 'same@test.com' });
+    await expect(User.collection.insertOne({ name: 'B', email: 'same@test.com' })).rejects.toMatchObject({ code: 11000 });
+    expect(await allowUsersWithoutEmailOnce()).toBeNull(); // once only
   });
 });

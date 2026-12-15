@@ -45,13 +45,17 @@ router.post('/',logging, async (req, res) => {
     try {
         const { username, password } = req.body;
         const email = username; 
+        // No username would query { email: undefined } and match whichever user comes first
+        if (typeof email !== 'string' || !email.trim()) {
+            return res.status(401).json({ success: false, message: 'Invalid credentials' });
+        }
 
         // Find user once (avoiding redundant queries)
         // password is select:false on the model, so ask for it explicitly
         const user_data = await users.findOne({ email }).select('+password');
 
-        // If user doesn't exist, return error
-        if (!user_data) {
+        // Unknown user, or staff without an app login (no password; admins act for them)
+        if (!user_data || user_data.hasLogin === false || !user_data.password) {
             return res.status(401).json({ success: false, message: 'Invalid credentials' });
         }
         // Compare the typed password with THIS user's hash. The old check,

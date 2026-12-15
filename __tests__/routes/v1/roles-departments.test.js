@@ -63,7 +63,7 @@ describe('POST /api/roles&departments — RBAC access lists', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.data.LEAVE_SUMMARY_ROLES).toEqual(
-      expect.arrayContaining(['Director', 'global_admin'])
+      expect.arrayContaining(['Director', 'global_admin', 'human_resources'])
     );
     expect(res.body.data.LEAVE_ADMIN_ROLES).toEqual(
       expect.arrayContaining(['admin', 'global_admin'])
@@ -77,7 +77,7 @@ describe('POST /api/roles&departments — RBAC access lists', () => {
       .send({ FEEDBACK_ADMIN_ROLES: true });
 
     expect(res.status).toBe(200);
-    expect(res.body.data.FEEDBACK_ADMIN_ROLES).toEqual(['global_admin']);
+    expect(res.body.data.FEEDBACK_ADMIN_ROLES).toEqual(['global_admin', 'Director']);
   });
 
   it('only returns the keys that were requested', async () => {

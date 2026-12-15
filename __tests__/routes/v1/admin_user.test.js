@@ -63,6 +63,7 @@ describe('admin_user routes', () => {
     name: 'Admin User',
     canApprove: true,
     Department: 'Finance',
+    employeeId: 'EMP-00012',
     createdAt: '2026-01-01T00:00:00.000Z',
   };
 
@@ -99,6 +100,7 @@ describe('admin_user routes', () => {
         name: sampleUser.name,
         canApprove: sampleUser.canApprove,
         Department: sampleUser.Department,
+        employeeId: sampleUser.employeeId,
         createdAt: sampleUser.createdAt,
       }),
       'EX',
@@ -107,6 +109,17 @@ describe('admin_user routes', () => {
     expect(response.headers['set-cookie']).toEqual(
       expect.arrayContaining([expect.stringContaining('sessionId=session-123')])
     );
+  });
+
+  it('sends the employee ID in the login response and keeps it in the session', async () => {
+    const response = await request(buildApp())
+      .post('/api/admin-user/login')
+      .send({ username: 'admin@example.com', password: 'plain-password' });
+
+    expect(response.status).toBe(200);
+    expect(response.body.user.employeeId).toBe('EMP-00012');
+    const [, stored] = mockRedisClient.set.mock.calls[0];
+    expect(JSON.parse(stored).employeeId).toBe('EMP-00012');
   });
 
   it('includes leave balance in the login response', async () => {

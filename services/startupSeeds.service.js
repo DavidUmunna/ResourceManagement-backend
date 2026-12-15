@@ -12,9 +12,11 @@ const fs = require('fs');
 const path = require('path');
 const KpiTemplate = require('../models/KpiTemplate');
 const LeavePolicy = require('../models/LeavePolicy');
+const User = require('../models/users_');
 const { parseStaffCsv, seedStaffLeaveSheet } = require('./staffLeavePolicy.service');
 const { runOnce } = require('./oneTimeJobs.service');
 const { repairMissingApprovals } = require('./approvalRepair.service');
+const { assignMissingEmployeeIds, duplicateEmployeeIds } = require('./employeeId.service');
 
 // HR's "Staff list for leave management" sheet: name -> leave category
 const STAFF_SHEET = path.join(__dirname, '..', 'migrationScripts', 'data', 'staff-leave-categories.csv');
@@ -89,6 +91,30 @@ async function seedStaffSheet(file = STAFF_SHEET) {
   return done ? Object.values(done).join('; ') : null;
 }
 
+// One-time: the users.email index used to be plain unique, so only one user could have no
+// email. Swap it for "unique when set" so staff without a login can be added.
+const EMAIL_INDEX_JOB = 'users-email-unique-when-set-v1';
+
+async function allowUsersWithoutEmailOnce() {
+  const { ran, result } = await runOnce(EMAIL_INDEX_JOB, async () => {
+    const indexes = await User.collection.indexes().catch((err) => {
+      if (err.codeName === 'NamespaceNotFound') return []; // no users collection yet
+      throw err;
+    });
+    const old = indexes.find((i) => i.name === 'email_1' && !i.partialFilterExpression);
+    if (old) await User.collection.dropIndex('email_1');
+    // Only the email index: building all of them would fail here on unrelated problems
+    // (e.g. duplicate employee IDs, which seedEmployeeIds reports)
+    await User.collection.createIndex(
+      { email: 1 },
+      { unique: true, partialFilterExpression: { email: { $type: 'string' } } }
+    );
+    return { replaced: Boolean(old) };
+  });
+  if (!ran) return null;
+  return result.replaced ? 'email index now allows staff without an email' : 'email index already correct';
+}
+
 // One-time: give an approval chain to orders the old create flow left without one.
 // Runs on the first start after deploy only; the result is kept in the onetimejobs collection.
 const REPAIR_APPROVALS_JOB = 'repair-missing-approval-chains-v1';
@@ -104,9 +130,24 @@ async function repairApprovalChainsOnce() {
   return `checked ${result.found} order(s), repaired ${result.fixed}, ${result.failed.length} need attention`;
 }
 
+// Every start: give an employee ID to anyone without one, then make sure IDs are unique.
+async function seedEmployeeIds() {
+  const { assigned } = await assignMissingEmployeeIds();
+  const duplicates = await duplicateEmployeeIds();
+  if (duplicates.length) {
+    console.warn(
+      `⚠️  Employee IDs used by more than one person (change one of each in Leave admin): ${JSON.stringify(duplicates)}`
+    );
+  } else {
+    await User.createIndexes(); // the unique employeeId index, if it couldn't be built before
+  }
+  return assigned ? `assigned ${assigned} employee ID(s)` : null;
+}
+
 // Runs every startup seed. Never throws: a seed failure is logged, not fatal.
 async function runStartupSeeds() {
   const seeds = [
+    ['users without email (one-time)', allowUsersWithoutEmailOnce],
     ['KPI templates', async () => {
       const added = await seedKpiTemplates();
       return added.length ? `added ${added.join(', ')}` : null;
@@ -115,6 +156,7 @@ async function runStartupSeeds() {
     ['staff leave sheet', () => seedStaffSheet()],
     ['leave policy', async () => ((await seedLeavePolicy()) ? 'created defaults' : null)],
     ['missing approval chains (one-time)', repairApprovalChainsOnce],
+    ['employee IDs', seedEmployeeIds],
   ];
 
   for (const [name, seed] of seeds) {
@@ -135,5 +177,8 @@ module.exports = {
   seedStaffSheet,
   repairApprovalChainsOnce,
   REPAIR_APPROVALS_JOB,
+  allowUsersWithoutEmailOnce,
+  EMAIL_INDEX_JOB,
+  seedEmployeeIds,
   runStartupSeeds,
 };

@@ -90,7 +90,10 @@ describe('Leave Routes', () => {
       expect(res.status).toBe(201);
       expect(res.body.success).toBe(true);
       expect(res.body.data.status).toBe('Pending');
-      expect(leaveService.createRequest).toHaveBeenCalledWith('staff-001', VALID_REQUEST_BODY);
+      // Filing for yourself: not entered by someone else, not a paper form
+      expect(leaveService.createRequest).toHaveBeenCalledWith(
+        'staff-001', VALID_REQUEST_BODY, { enteredBy: null, paperForm: false }
+      );
     });
 
     it('returns 400 when leaveType is invalid', async () => {

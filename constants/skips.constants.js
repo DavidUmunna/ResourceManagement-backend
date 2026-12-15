@@ -8,7 +8,9 @@
 
 // Roles allowed to perform a manual (fallback) scan (FR-10) and to approve
 // waybills internally (FR-17d).
-const MANUAL_SCAN_ROLES = ["admin", "global_admin", "Waste Management Supervisor"];
+const { SUPER_ADMIN_ROLES } = require("./access.constants");
+
+const MANUAL_SCAN_ROLES = ["admin", ...SUPER_ADMIN_ROLES, "Waste Management Supervisor"];
 const WAYBILL_APPROVER_ROLES = MANUAL_SCAN_ROLES;
 
 // Roles that receive consolidated issue notifications (FR-28).

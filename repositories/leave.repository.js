@@ -11,6 +11,7 @@ const {
   DEFAULT_FLAT_ENTITLEMENTS,
   SUPERVISOR_ROLES,
   SUPERVISOR_LEVELS,
+  DEPARTMENT_MANAGER_ROLES,
 } = require('../constants/leave.constants');
 
 const PERSON = 'name email Department position';
@@ -256,35 +257,52 @@ exports.userExists = async (userId) => Boolean(await User.exists({ _id: userId }
 
 exports.canBeSupervisor = async (userId) => Boolean(await User.exists({ _id: userId, ...SUPERVISOR_FILTER }));
 
-// Head of the department called `departmentName` (users.Department), or null
-exports.departmentHeadOf = async (departmentName) => {
-  if (!departmentName) return null;
+// ── Head of department step ──────────────────────────────────────────────────
+// Signed by the head set on the department (Department.headOfDepartment). When none is set,
+// any of the department's managers signs it instead, so it doesn't wait for an admin.
+
+const MANAGER_FILTER = {
+  hasLogin: { $ne: false },
+  $or: [{ role: { $in: DEPARTMENT_MANAGER_ROLES } }, { level: { $in: SUPERVISOR_LEVELS } }],
+};
+const isDepartmentManager = (u) =>
+  Boolean(u) && u.hasLogin !== false &&
+  (DEPARTMENT_MANAGER_ROLES.includes(u.role) || SUPERVISOR_LEVELS.includes(u.level));
+
+/**
+ * Who signs the HOD step for staff of `departmentName`.
+ * { ids, names, viaHead }: viaHead is true when a head is set (then ids is just the head),
+ * false when it falls back to the department's managers (ids may be empty: an admin signs).
+ */
+exports.hodApproversFor = async (departmentName) => {
+  if (!departmentName) return { ids: [], names: [], viaHead: false };
   const dept = await Department.findOne({ name: departmentName }).select('headOfDepartment').lean();
-  return dept?.headOfDepartment?.user || null;
-};
-
-// Users whose home department is headed by `userId`
-exports.membersOfDepartmentsHeadedBy = async (userId) => {
-  const depts = await Department.find({ 'headOfDepartment.user': userId }).select('name').lean();
-  if (!depts.length) return [];
-  const users = await User.find({ Department: { $in: depts.map((d) => d.name) } }).select('_id').lean();
-  return users.map((u) => u._id);
-};
-
-// Names of the heads of the given departments: { [departmentName]: 'Head Name' }
-exports.departmentHeadNames = async (departmentNames) => {
-  const names = [...new Set(departmentNames.filter(Boolean))];
-  if (!names.length) return {};
-  const depts = await Department.find({ name: { $in: names }, 'headOfDepartment.user': { $ne: null } })
-    .select('name headOfDepartment')
-    .populate('headOfDepartment.user', 'name')
-    .lean();
-  const out = {};
-  for (const d of depts) {
-    const name = d.headOfDepartment?.user?.name || d.headOfDepartment?.name;
-    if (name) out[d.name] = name;
+  const headId = dept?.headOfDepartment?.user;
+  if (headId) {
+    const head = await User.findById(headId).select('name').lean();
+    const name = head?.name || dept.headOfDepartment.name;
+    return { ids: [headId], names: name ? [name] : [], viaHead: true };
   }
-  return out;
+  const managers = await User.find({ Department: departmentName, ...MANAGER_FILTER })
+    .select('name').sort({ name: 1 }).lean();
+  return { ids: managers.map((m) => m._id), names: managers.map((m) => m.name).filter(Boolean), viaHead: false };
+};
+
+// Staff whose HOD step `userId` signs: everyone in the departments they head, plus their own
+// department when it has no head set and they are one of its managers.
+exports.hodMembersFor = async (userId) => {
+  const [headed, me] = await Promise.all([
+    Department.find({ 'headOfDepartment.user': userId }).select('name').lean(),
+    User.findById(userId).select('Department role level hasLogin').lean(),
+  ]);
+  const names = headed.map((d) => d.name);
+  if (me?.Department && !names.includes(me.Department) && isDepartmentManager(me)) {
+    const own = await Department.findOne({ name: me.Department }).select('headOfDepartment').lean();
+    if (!own?.headOfDepartment?.user) names.push(me.Department);
+  }
+  if (!names.length) return [];
+  const users = await User.find({ Department: { $in: names } }).select('_id').lean();
+  return users.map((u) => u._id);
 };
 
 // Names of everyone holding one of `roles`, sorted

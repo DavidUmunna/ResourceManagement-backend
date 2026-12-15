@@ -10,6 +10,7 @@ const csrf=require("csurf")
 const csrfProtection=csrf({cookie:true})
 const { DEPARTMENT_ADMIN_ROLES, USER_ADMIN_ROLES } = require("../../constants/department.constants")
 const { USER_LEVELS } = require("../../constants/userLevel.constants")
+const { LEAVE_CATEGORIES } = require("../../constants/leave.constants")
 const Department = require("../../models/Department")
 const { isHeadOfAnyDepartment } = require("../../services/departmentAccess")
 const membership = require("../../services/departmentMembership")
@@ -133,7 +134,35 @@ router.post('/', auth, requireUserAdmin, async (req, res) => {
   try {
     const can_approve_roles = ["procurement_officer", "human_resources", "internal_auditor", "global_admin","waste_mnagement_manager","waste_management_supervisor",
       "PVT_manager","Environmental_lab_manager","Financial_manager","Accountant","Director","Contracts_manager"];
-    const { name, email, password, Department, role } = req.body;
+    const { name, email, password, Department, role, hasLogin, leaveCategory, employeeId } = req.body;
+
+    // Staff without an app login: no email or password, never sign in; admins/HR file their leave.
+    if (hasLogin === false || hasLogin === 'false') {
+      if (typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ message: "Name is required" })
+      }
+      if (leaveCategory && !LEAVE_CATEGORIES.includes(leaveCategory)) {
+        return res.status(400).json({ message: `Leave category must be one of: ${LEAVE_CATEGORIES.join(', ')}` })
+      }
+      // Left blank, the system assigns the next one (EMP-00001, ...)
+      const givenId = typeof employeeId === 'string' ? employeeId.trim() : '';
+      if (givenId && await User.exists({ employeeId: givenId })) {
+        return res.status(409).json({ message: "That employee ID is already used by someone else" })
+      }
+      const staffMember = new User({
+        name: name.trim(),
+        Department,
+        role: role || 'staff',
+        hasLogin: false,
+        canApprove: false,
+        leaveCategory: leaveCategory || null,
+        employeeId: givenId,
+      });
+      await staffMember.save();
+      if (Department) await membership.onUserDepartmentSet(staffMember, null, Department);
+      return res.status(201).json({ success: true, message: "Staff member added (no app login)", data: staffMember });
+    }
+
     if (!/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-z]{2,}$/.test(email)){
       return res.status(403).json({message:"email does not match format"})
     }
@@ -252,10 +281,21 @@ router.put("/:id/updateuser", auth, requireUserAdmin, async(req,res)=>{
       user_update.email=email
 
     }
+    // Giving a staff member without a login an account: both an email and a password are needed.
+    const givingLogin = user_update.hasLogin === false && email &&
+      typeof password === 'string' && password.trim() !== ''
+    if (givingLogin) {
+      if (password.length < 8) {
+        return res.status(400).json({ success:false, message:"A password of at least 8 characters is required" })
+      }
+      user_update.hasLogin = true
+    }
     // Sent as a boolean (or "true"/"false"); false must be saved too, to remove approval rights.
     if (canApprove !== undefined && canApprove !== null && canApprove !== ''){
       user_update.canApprove = canApprove === true || canApprove === 'true'
     }
+    // Someone without a login could never act on an approval
+    if (user_update.hasLogin === false) user_update.canApprove = false
     if (name){
       user_update.name=name
     }

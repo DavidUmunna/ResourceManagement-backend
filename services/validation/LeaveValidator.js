@@ -105,6 +105,8 @@ class LeaveValidator extends BaseValidator {
     if (data.employeeId !== undefined) {
       if (typeof data.employeeId !== 'string' || data.employeeId.length > 50) {
         errors.push('Employee ID must be text of at most 50 characters');
+      } else if (!data.employeeId.trim()) {
+        errors.push('Employee ID cannot be empty');
       } else fields.employeeId = data.employeeId.trim();
     }
     if (data.position !== undefined) {

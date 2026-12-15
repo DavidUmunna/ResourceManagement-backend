@@ -25,7 +25,9 @@ const LeaveStatus = {
 };
 
 // Roles that can approve/reject and manage leave entitlements
-const ADMIN_ROLES = ['admin', 'global_admin'];
+const { SUPER_ADMIN_ROLES } = require('./access.constants');
+
+const ADMIN_ROLES = ['admin', ...SUPER_ADMIN_ROLES];
 
 // Staff grade. Decides the annual leave entitlement. Stored on users.leaveCategory.
 const LeaveCategory = {
@@ -93,12 +95,19 @@ const HR_ROLES = ['human_resources'];
 // Who can be picked as the supervisor (first approver) on form LF 01: managers, supervisors
 // and admins. That is anyone with one of these roles, or whose users.level is Senior Manager / Manager.
 const SUPERVISOR_ROLES = [
-  'admin', 'global_admin',
+  'admin', ...SUPER_ADMIN_ROLES,
   'Waste Management Manager', 'Logistics Manager', 'PVT_manager', 'Environmental_lab_manager',
   'Financial_manager', 'Contracts_manager', 'BD_manager', 'Engineering_manager', 'Facility Manager',
   'Waste Management Supervisor', 'lab_supervisor',
 ];
 const SUPERVISOR_LEVELS = ['SENIOR_MANAGER', 'MANAGER'];
+
+// A department's managers: these roles, or users.level Senior Manager / Manager. When a
+// department has no head of department set, its managers sign the HOD step instead.
+const DEPARTMENT_MANAGER_ROLES = [
+  'Waste Management Manager', 'Logistics Manager', 'PVT_manager', 'Environmental_lab_manager',
+  'Financial_manager', 'Contracts_manager', 'BD_manager', 'Engineering_manager', 'Facility Manager',
+];
 
 // Finance section of LF 01 ("Leave Allowance Due / Paid"). HR enters the amount due; these
 // roles record the payment. Paid once a year per employee, with an Annual leave.
@@ -121,6 +130,7 @@ module.exports = {
   FINANCE_ROLES,
   SUPERVISOR_ROLES,
   SUPERVISOR_LEVELS,
+  DEPARTMENT_MANAGER_ROLES,
   ALLOWANCE_LEAVE_TYPE,
   MAX_ALLOWANCE_AMOUNT,
   NOTICE_DAYS,

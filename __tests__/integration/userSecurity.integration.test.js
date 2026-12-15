@@ -245,7 +245,7 @@ describe('users.Department follows department membership', () => {
   });
 });
 
-describe('user accounts can only be managed by global admins', () => {
+describe('user accounts can only be managed by global admins and Directors', () => {
   it('staff cannot create users or promote themselves', async () => {
     const create = await request(app()).post('/api/users').set('Cookie', login(staff))
       .send({ name: 'Evil', email: 'evil@test.com', password: 'longenough', role: 'global_admin' });
@@ -255,11 +255,15 @@ describe('user accounts can only be managed by global admins', () => {
     expect((await User.findById(staff._id).lean()).role).toBe('staff');
   });
 
-  it('heads of department and the Director cannot manage accounts either', async () => {
-    for (const u of [head, director]) {
-      const res = await request(app()).put(`/api/users/${staff._id}/updateuser`).set('Cookie', login(u)).send({ role: 'admin' });
-      expect(res.status).toBe(403);
-    }
+  it('heads of department cannot manage accounts either', async () => {
+    const res = await request(app()).put(`/api/users/${staff._id}/updateuser`).set('Cookie', login(head)).send({ role: 'admin' });
+    expect(res.status).toBe(403);
+  });
+
+  it('a Director has full access and can manage accounts like a global admin', async () => {
+    const res = await request(app()).put(`/api/users/${staff._id}/updateuser`).set('Cookie', login(director)).send({ Department: 'IT' });
+    expect(res.status).toBe(200);
+    expect((await User.findById(staff._id).lean()).Department).toBe('IT');
   });
 
   it('global admins can create users; weak passwords and duplicates are refused', async () => {
@@ -389,5 +393,57 @@ describe('approval rights and work status on the Users page', () => {
 
     await update(staff, { WorkStatus: 'Remote' });
     expect(await User.findById(staff._id).lean()).toMatchObject({ WorkStatus: 'Remote', WorkStatusSetBy: 'admin' });
+  });
+});
+
+describe('staff without an app login', () => {
+  const addStaff = (body, as = admin) => request(app()).post('/api/users').set('Cookie', login(as)).send(body);
+
+  it('admins can add several staff with just a name and department (no email or password)', async () => {
+    const a = await addStaff({ hasLogin: false, name: 'Ada Cleaner', Department: 'Procurement_department', leaveCategory: 'JUNIOR' });
+    const b = await addStaff({ hasLogin: false, name: 'Bayo Driver', Department: 'Procurement_department' });
+
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    const ada = await User.findOne({ name: 'Ada Cleaner' }).lean();
+    expect(ada).toMatchObject({ hasLogin: false, canApprove: false, role: 'staff', leaveCategory: 'JUNIOR' });
+    expect(ada.email).toBeUndefined();
+    // They're members of their department like anyone else
+    const p = await Department.findById(procurement._id).lean();
+    expect(p.users.map((m) => String(m._id))).toContain(String(ada._id));
+  });
+
+  it('still needs a name, and only admins can add them', async () => {
+    expect((await addStaff({ hasLogin: false, name: '  ' })).status).toBe(400);
+    expect((await addStaff({ hasLogin: false, name: 'Sneaky' }, staff)).status).toBe(403);
+  });
+
+  it('they can never sign in, and a missing username matches nobody', async () => {
+    await addStaff({ hasLogin: false, name: 'Ada Cleaner' });
+    const bcrypt = require('bcrypt');
+    bcrypt.compare.mockClear();
+
+    for (const username of [undefined, null, '']) {
+      const res = await request(app()).post('/api/signin').send({ username, password: 'secret' });
+      expect(res.status).toBe(401);
+    }
+    expect(bcrypt.compare).not.toHaveBeenCalled(); // refused before any password check
+  });
+
+  it('cannot be given approval rights, and can be given a login later', async () => {
+    await addStaff({ hasLogin: false, name: 'Ada Cleaner' });
+    const ada = await User.findOne({ name: 'Ada Cleaner' });
+    const update = (body) => request(app()).put(`/api/users/${ada._id}/updateuser`).set('Cookie', login(admin)).send(body);
+
+    await update({ canApprove: true });
+    expect((await User.findById(ada._id).lean()).canApprove).toBe(false);
+
+    expect((await update({ email: 'ada@test.com', password: 'short' })).status).toBe(400);
+    const res = await update({ email: 'ada@test.com', password: 'longenough' });
+    expect(res.status).toBe(200);
+    expect(await User.findById(ada._id).lean()).toMatchObject({ hasLogin: true, email: 'ada@test.com' });
+
+    const signin = await request(app()).post('/api/signin').send({ username: 'ada@test.com', password: 'longenough' });
+    expect(signin.status).not.toBe(401);
   });
 });

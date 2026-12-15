@@ -5,9 +5,13 @@ const { USER_LEVELS } = require('../constants/userLevel.constants')
 
 const UserSchema = new Schema({
   name: { type: String, required: true },
-  email: { type: String, required: true, unique:true},
+  // Staff without an app login (no email, never sign in) are kept as users with hasLogin: false
+  // so leave, balances and departments work the same for them. Admins act on their behalf.
+  hasLogin: { type: Boolean, default: true },
+  // Unique when set (see the index below); only required for people who sign in.
+  email: { type: String, trim: true, required: function () { return this.hasLogin !== false } },
   // Never returned by queries unless asked for with .select('+password') (login only)
-  password: { type: String, required: true, select: false },
+  password: { type: String, select: false, required: function () { return this.hasLogin !== false } },
   Department:{type:String, enum:["waste_management_dep","PVT","Environmental_lab_dep","accounts_dep","Human resources","Administration",
     "IT","QHSE_dep","Procurement_department","Contracts_Department","Business_Development","Engineering_Department","Visitor"]},
   role: { type: String, enum: ["admin", "procurement_officer","human_resources","staff",
@@ -29,6 +33,7 @@ const UserSchema = new Schema({
   // JUNIOR_STAFF). Set by hand from the Users panel; null until someone sets it.
   level:{type:String,enum:[...USER_LEVELS,null],default:null},
   // Shown on the leave application form (LF 01); set by HR/admin
+  // Staff number, e.g. EMP-00042. Set by the system (services/employeeId.service.js); HR can change it
   employeeId:{type:String,trim:true,default:''},
   joiningDate:{type:Date,default:null},
   position:{type:String,trim:true,default:''},
@@ -47,5 +52,19 @@ UserSchema.virtual('leaveBalances', {
   foreignField: 'user',
 });
 
+
+// Emails are unique, but several staff without a login can have none. Replaces the old plain
+// unique index on existing databases via a one-time startup job (services/startupSeeds.service.js).
+UserSchema.index({ email: 1 }, { unique: true, partialFilterExpression: { email: { $type: 'string' } } })
+
+// No two people share an employee ID. Users without one yet ('') are left out.
+UserSchema.index({ employeeId: 1 }, { unique: true, partialFilterExpression: { employeeId: { $type: 'string', $gt: '' } } })
+
+// Every new account gets the next employee ID unless one was given
+UserSchema.pre('save', async function assignEmployeeId() {
+  if (!this.isNew || this.employeeId) return;
+  const { nextEmployeeId } = require('../services/employeeId.service');
+  this.employeeId = await nextEmployeeId();
+});
 
 module.exports=model("user", UserSchema);

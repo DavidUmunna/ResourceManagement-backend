@@ -823,11 +823,21 @@ describe('approval chain (form LF 01)', () => {
     const { head, applicant, supervisor, director, hr, bystander } = await office();
     const { data: req } = await apply(applicant, supervisor);
 
-    for (const wrong of [head, director, hr, bystander]) {
+    for (const wrong of [head, hr, bystander]) {
       expect((await failureOf(leaveService.approveRequest(as(wrong), req._id))).message).toBe('FORBIDDEN');
     }
     expect((await failureOf(leaveService.rejectRequest(as(bystander), req._id, 'no'))).message).toBe('FORBIDDEN');
     expect((await LeaveRequest.findById(req._id)).stage).toBe('SUPERVISOR');
+  });
+
+  it('a Director has full access: they can sign any step on behalf of its approver', async () => {
+    const { applicant, supervisor, director } = await office();
+    const { data: req } = await apply(applicant, supervisor);
+
+    const { data } = await leaveService.approveRequest(as(director), req._id);
+
+    expect(data.stage).toBe('HOD');
+    expect(data.approvals.at(-1)).toMatchObject({ stage: 'SUPERVISOR', onBehalf: true, byName: 'The MD' });
   });
 
   it('nobody approves their own request, not even an admin', async () => {
@@ -923,6 +933,8 @@ describe('approval chain (form LF 01)', () => {
     await leaveService.approveRequest(as(supervisor), req._id);
     expect(await awaiting(supervisor)).toEqual([]);
     expect(await awaiting(head)).toEqual([String(req._id)]);
+    expect(await awaiting(hr)).toEqual([]);
+    // A Director has full rights, but To Approve only lists what waits for their signature
     expect(await awaiting(director)).toEqual([]);
 
     await leaveService.approveRequest(as(head), req._id);
@@ -1048,13 +1060,47 @@ describe('LF 01 API', () => {
     expect(new Date(balance.body.data.employee.joiningDate).getFullYear()).toBe(2021);
   });
 
+  it('PUT /employee/:userId will not clear an employee ID or give one that someone else has', async () => {
+    const user = await makeUser('JUNIOR');
+    const other = await makeUser('JUNIOR');
+    mockCurrentUser = { userId: String(new mongoose.Types.ObjectId()), role: 'human_resources' };
+
+    const empty = await request(app).put(`/api/v2/leave/employee/${user._id}`).send({ employeeId: '  ' });
+    expect(empty.status).toBe(400);
+
+    const taken = await request(app).put(`/api/v2/leave/employee/${user._id}`).send({ employeeId: other.employeeId });
+    expect(taken.status).toBe(409);
+    expect(taken.body.message).toMatch(/already used/);
+  });
+
+  it('PUT /employee/:userId refuses a taken ID even while the unique index is missing', async () => {
+    // Old hand-typed duplicates stop the unique index being built (see seedEmployeeIds)
+    await User.collection.dropIndex('employeeId_1');
+    try {
+      const user = await makeUser('JUNIOR');
+      const other = await makeUser('JUNIOR');
+      mockCurrentUser = { userId: String(new mongoose.Types.ObjectId()), role: 'human_resources' };
+
+      const taken = await request(app).put(`/api/v2/leave/employee/${user._id}`).send({ employeeId: ` ${other.employeeId} ` });
+      expect(taken.status).toBe(409);
+      expect(await User.countDocuments({ employeeId: other.employeeId })).toBe(1);
+
+      // Saving someone's own ID again is fine
+      const same = await request(app).put(`/api/v2/leave/employee/${user._id}`).send({ employeeId: user.employeeId });
+      expect(same.status).toBe(200);
+    } finally {
+      await User.syncIndexes();
+    }
+  });
+
   it('GET /balance sends the user ID, role and account date for the form to fall back on', async () => {
     const user = await makeUser('JUNIOR', { role: 'Accountant' });
     mockCurrentUser = { userId: String(user._id), role: 'Accountant' };
 
     const { body } = await request(app).get('/api/v2/leave/balance');
 
-    expect(body.data.employee).toMatchObject({ _id: String(user._id), role: 'Accountant', employeeId: '', position: '' });
+    expect(body.data.employee).toMatchObject({ _id: String(user._id), role: 'Accountant', position: '' });
+    expect(body.data.employee.employeeId).toMatch(/^EMP-\d{5}$/); // given by the system
     expect(new Date(body.data.employee.createdAt).getTime()).toBe(user.createdAt.getTime());
   });
 
@@ -1354,7 +1400,7 @@ describe('who can be the supervisor', () => {
     });
   };
 
-  it.each(['admin', 'global_admin', 'PVT_manager', 'Waste Management Manager', 'Facility Manager', 'Financial_manager',
+  it.each(['admin', 'global_admin', 'Director', 'PVT_manager', 'Waste Management Manager', 'Facility Manager', 'Financial_manager',
     'Waste Management Supervisor', 'lab_supervisor'])(
     'a %s can be picked',
     async (role) => {
@@ -1370,7 +1416,7 @@ describe('who can be the supervisor', () => {
   });
 
   it.each([
-    ['staff', null], ['Accountant', null], ['human_resources', null], ['Director', null],
+    ['staff', null], ['Accountant', null], ['human_resources', null],
     ['staff', 'ASSISTANT_MANAGER'], ['staff', 'SENIOR_STAFF'], ['staff', 'JUNIOR_STAFF'],
   ])('a %s with level %s is refused', async (role, level) => {
     const user = await makeUser(null, { role });
@@ -1477,6 +1523,76 @@ describe('no supervisor named', () => {
     const { data: signed } = await leaveService.approveRequest(ADMIN, data._id);
     expect(signed.stage).toBe('MD');
     expect(signed.approvals.at(-1)).toMatchObject({ stage: 'HOD', decision: 'Approved', onBehalf: true });
+  });
+
+  // ── No head of department set: the department's managers sign that step ──
+  describe("no head of department set: the department's manager signs", () => {
+    it('the manager sees it in To Approve and signs it themselves, not on behalf', async () => {
+      const manager = await makeUser(null, { name: 'Lab Manager', Department: 'Environmental_lab_dep', role: 'Environmental_lab_manager' });
+      const applicant = await makeUser('JUNIOR', { Department: 'Environmental_lab_dep' });
+      const { data } = await applyWithout(applicant);
+      expect(data.stage).toBe('HOD');
+
+      mockCurrentUser = asUser(manager);
+      const awaiting = await request(app).get('/api/v2/leave/requests?scope=awaiting');
+      expect(awaiting.body.data.map((r) => String(r._id))).toEqual([String(data._id)]);
+
+      const { data: signed } = await leaveService.approveRequest(asUser(manager), data._id);
+      expect(signed.stage).toBe('MD');
+      expect(signed.approvals.at(-1)).toMatchObject({ stage: 'HOD', decision: 'Approved', onBehalf: false, byName: 'Lab Manager' });
+    });
+
+    it("a manager who is the department's only manager skips the step and goes to the MD", async () => {
+      const manager = await makeUser('MANAGER', { Department: 'Engineering_Department', role: 'Engineering_manager' });
+      const { data } = await applyWithout(manager);
+
+      expect(data.stage).toBe('MD');
+      expect(data.approvals.map((a) => [a.stage, a.comment])).toEqual([
+        ['SUPERVISOR', 'No supervisor named'],
+        ['HOD', "Applicant is the department's manager"],
+      ]);
+    });
+
+    it("with two managers, the other one signs the applying manager's HOD step", async () => {
+      const applicant = await makeUser('MANAGER', { name: 'Waste Manager', Department: 'waste_management_dep', role: 'Waste Management Manager' });
+      const other = await makeUser(null, { name: 'Logistics Manager', Department: 'waste_management_dep', role: 'Logistics Manager' });
+      const { data } = await applyWithout(applicant);
+      expect(data.stage).toBe('HOD');
+
+      await expect(leaveService.approveRequest(asUser(applicant), data._id)).rejects.toThrow('OWN_REQUEST');
+      const { data: signed } = await leaveService.approveRequest(asUser(other), data._id);
+      expect(signed.approvals.at(-1)).toMatchObject({ stage: 'HOD', onBehalf: false, byName: 'Logistics Manager' });
+    });
+
+    it('skips the step when a department manager already signed as supervisor', async () => {
+      const manager = await makeUser(null, { Department: 'PVT', role: 'PVT_manager' });
+      const applicant = await makeUser('JUNIOR', { Department: 'PVT' });
+      const { data: req } = await applyWithout(applicant, { supervisor: String(manager._id) });
+
+      const { data } = await leaveService.approveRequest(asUser(manager), req._id);
+
+      expect(data.stage).toBe('MD');
+      expect(data.approvals.at(-1)).toMatchObject({ stage: 'HOD', decision: 'Skipped', comment: 'A department manager already signed' });
+    });
+
+    it('once a head is set, only the head signs: other managers cannot and do not see it', async () => {
+      const { head, applicant } = await pvt();
+      const manager = await makeUser(null, { Department: 'PVT', role: 'PVT_manager' });
+      const { data } = await applyWithout(applicant);
+
+      mockCurrentUser = asUser(manager);
+      expect((await request(app).get('/api/v2/leave/requests?scope=awaiting')).body.data).toEqual([]);
+      await expect(leaveService.approveRequest(asUser(manager), data._id)).rejects.toThrow('FORBIDDEN');
+      expect((await leaveService.approveRequest(asUser(head), data._id)).data.stage).toBe('MD');
+    });
+
+    it('a manager of another department cannot sign it', async () => {
+      const outsider = await makeUser(null, { Department: 'PVT', role: 'PVT_manager' });
+      const applicant = await makeUser('JUNIOR', { Department: 'Engineering_Department' });
+      const { data } = await applyWithout(applicant);
+
+      await expect(leaveService.approveRequest(asUser(outsider), data._id)).rejects.toThrow('FORBIDDEN');
+    });
   });
 
   it('a supervisor who is named must still be a manager, supervisor or admin', async () => {
@@ -1586,8 +1702,16 @@ describe('approver names on pending requests', () => {
     expect(out.supervisor.name).toBe('Supervisor');
   });
 
-  it('gives an empty list when the department has no head', async () => {
+  it("names the department's managers when it has no head set", async () => {
     const { applicant, supervisor } = await office({ withHead: false });
+    const { data } = await apply(applicant, supervisor);
+
+    expect((await leaveService.withApprovers(data)).approvers.HOD).toEqual(['Head of PVT', 'Supervisor']);
+  });
+
+  it('gives an empty list when the department has neither a head nor a manager', async () => {
+    const applicant = await makeUser('JUNIOR', { name: 'Applicant', Department: 'IT' });
+    const supervisor = await makeUser(null, { name: 'Outside Manager', role: 'PVT_manager' });
     const { data } = await apply(applicant, supervisor);
 
     expect((await leaveService.withApprovers(data)).approvers.HOD).toEqual([]);
@@ -1616,5 +1740,105 @@ describe('approver names on pending requests', () => {
     expect(list.status).toBe(200);
     expect(list.body.data[0].approvers.HOD).toEqual(['Head of PVT']);
     expect(one.body.data.approvers.MD).toEqual(['The MD']);
+  });
+});
+
+// ── Admins/HR keying in leave for staff (incl. staff without an app login) ──
+describe('leave filed by admins and HR, and paper forms', () => {
+  const noLoginStaff = (name, leaveCategory = 'JUNIOR') =>
+    User.create({ name, hasLogin: false, leaveCategory, Department: 'PVT' });
+  const form = (applicant, days, extra = {}) => ({
+    applicantId: String(applicant._id),
+    leaveType: 'Annual',
+    ...workingDays(days),
+    reason: 'Family matters to attend to',
+    leaveAddress: '12 Example Street, Port Harcourt',
+    declaration: true,
+    ...extra,
+  });
+  const HR = () => ({ userId: String(new mongoose.Types.ObjectId()), role: 'human_resources', name: 'HR Officer' });
+
+  it('keeps several staff without an email or login', async () => {
+    await noLoginStaff('Ada Cleaner');
+    await noLoginStaff('Bayo Driver');
+    expect(await User.countDocuments({ hasLogin: false })).toBe(2);
+  });
+
+  it('HR keys in a signed paper form: it waits for HR with the earlier steps signed on paper', async () => {
+    const ada = await noLoginStaff('Ada Cleaner');
+    const hr = HR();
+    mockCurrentUser = hr;
+
+    const res = await request(app).post('/api/v2/leave/requests').send(form(ada, 4, { paperForm: true }));
+
+    expect(res.status).toBe(201);
+    const saved = await LeaveRequest.findById(res.body.data._id).lean();
+    expect(saved).toMatchObject({ status: 'Pending', stage: 'HR', paperForm: true, overAllowance: false, shortNotice: false });
+    expect(String(saved.user)).toBe(String(ada._id));
+    expect(String(saved.enteredBy)).toBe(hr.userId);
+    expect(saved.approvals.map((a) => [a.stage, a.decision, a.onBehalf, a.comment])).toEqual([
+      ['SUPERVISOR', 'Approved', true, 'Approved on paper form'],
+      ['HOD', 'Approved', true, 'Approved on paper form'],
+      ['MD', 'Approved', true, 'Approved on paper form'],
+    ]);
+
+    // It shows in HR's queue, and HR's confirmation takes the days off
+    expect((await request(app).get('/api/v2/leave/requests?scope=awaiting')).body.data).toHaveLength(1);
+    const confirm = await request(app).put(`/api/v2/leave/requests/${saved._id}/approve`).send({});
+    expect(confirm.status).toBe(200);
+    expect((await LeaveRequest.findById(saved._id).lean()).status).toBe('Approved');
+    expect((await balanceOf(ada)).Annual.taken).toBe(4);
+  });
+
+  it('records a paper form over the allowance, flagged, and HR can still confirm it', async () => {
+    const ada = await noLoginStaff('Ada Cleaner'); // JUNIOR: 2 weeks = 10 days
+    mockCurrentUser = HR();
+
+    const res = await request(app).post('/api/v2/leave/requests').send(form(ada, 12, { paperForm: true }));
+    expect(res.status).toBe(201);
+    expect(res.body.data.overAllowance).toBe(true);
+
+    expect((await request(app).put(`/api/v2/leave/requests/${res.body.data._id}/approve`).send({})).status).toBe(200);
+    expect((await balanceOf(ada)).Annual.taken).toBe(12);
+  });
+
+  it('still refuses an ordinary request over the allowance', async () => {
+    const ada = await noLoginStaff('Ada Cleaner');
+    mockCurrentUser = HR();
+
+    const res = await request(app).post('/api/v2/leave/requests').send(form(ada, 12));
+
+    expect(res.status).toBe(400);
+    expect(await LeaveRequest.countDocuments()).toBe(0);
+  });
+
+  it('an admin can apply for someone; it then goes through the normal approval chain', async () => {
+    const ada = await noLoginStaff('Ada Cleaner');
+    const supervisor = await makeUser(null, { role: 'PVT_manager' });
+    mockCurrentUser = { ...ADMIN };
+
+    const res = await request(app).post('/api/v2/leave/requests')
+      .send(form(ada, 3, { supervisor: String(supervisor._id) }));
+
+    expect(res.status).toBe(201);
+    const saved = await LeaveRequest.findById(res.body.data._id).lean();
+    expect(saved).toMatchObject({ stage: 'SUPERVISOR', paperForm: false });
+    expect(String(saved.enteredBy)).toBe(ADMIN.userId);
+  });
+
+  it('staff cannot file for someone else or key in paper forms', async () => {
+    const ada = await noLoginStaff('Ada Cleaner');
+    const me = await makeUser('JUNIOR');
+    mockCurrentUser = { userId: String(me._id), role: 'staff' };
+
+    expect((await request(app).post('/api/v2/leave/requests').send(form(ada, 2))).status).toBe(403);
+    expect((await request(app).post('/api/v2/leave/requests').send(form(me, 2, { paperForm: true }))).status).toBe(403);
+    expect(await LeaveRequest.countDocuments()).toBe(0);
+  });
+
+  it('refuses a malformed employee id', async () => {
+    mockCurrentUser = HR();
+    const res = await request(app).post('/api/v2/leave/requests').send({ ...form({ _id: 'nope' }, 2) });
+    expect(res.status).toBe(400);
   });
 });
