@@ -1,5 +1,8 @@
 const inventorylogs=require("../../models/inventory_logs");
 const inventory_logs = require('../../models/inventory_logs');
+const InventoryItem = require('../../models/inventory');
+const mongoose = require('mongoose');
+const { categoryFilterFor } = require('../../constants/inventory.constants');
 const express=require("express")
 const {getPagination,getPagingData}=require("../../Global_Functions/pagination")
 const ExcelJS=require("exceljs")
@@ -21,43 +24,97 @@ router.get('/categories', auth, async (req, res) => {
       res.status(500).json({ success: false, message: 'Failed to fetch categories' });
     }
 });
-router.post('/create',csrfProtection, async(req,res)=>{
+const LOG_STATUSES = ['pending', 'returned', 'completed'];
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Adds the list page's search box, status and category filters to a log
+// query, so they cover every page of logs, not just the one on screen.
+function applyLogFilters(filter, { search, status, category } = {}) {
+  if (typeof status === 'string' && LOG_STATUSES.includes(status)) filter.status = status;
+  if (typeof category === 'string' && category && category !== 'All') {
+    // A department limited to one category can't widen it with this filter.
+    if (filter.category && filter.category !== category) filter._id = null;
+    else filter.category = category;
+  }
+  if (typeof search === 'string' && search.trim()) {
+    const term = new RegExp(escapeRegex(search.trim().slice(0, 100)), 'i');
+    filter.$or = ['Staff_Name', 'inventory_item', 'purpose', 'category', 'status', 'Department']
+      .map((field) => ({ [field]: term }));
+  }
+  return filter;
+}
+
+// Looks up the inventory item a log points to. Returns the item, or an
+// error message when the id is missing, malformed or unknown.
+async function findInventoryItem(itemId) {
+  if (!itemId) return { error: 'Pick an item from the inventory list' };
+  if (!mongoose.isValidObjectId(itemId)) return { error: 'That inventory item does not exist' };
+  const item = await InventoryItem.findById(itemId).select('name category').lean();
+  if (!item) return { error: 'That inventory item does not exist' };
+  return { item };
+}
+
+// The items the log form can pick from, for the signed-in user's department.
+router.get('/items', auth, async (req, res) => {
+  try {
+    const filter = categoryFilterFor(req.user, req.user?.Department);
+    const items = await InventoryItem.find(filter)
+      .select('name category sku quantity')
+      .sort({ category: 1, name: 1 })
+      .lean();
+    res.json({ success: true, data: items });
+  } catch (err) {
+    console.error('from inventory log items:', err);
+    res.status(500).json({ success: false, message: 'Failed to fetch inventory items' });
+  }
+});
+
+router.post('/create', auth, csrfProtection, async(req,res)=>{
   try{
 
-    const {Staff_Name, quantity, inventory_item, purpose,status,category,Department}=req.body
+    const {Staff_Name, quantity, item: itemId, purpose,status,Department}=req.body
+
+    // The item, its name and its category all come from the inventory list,
+    // not from what was typed.
+    const { item, error } = await findInventoryItem(itemId)
+    if (error) return res.status(400).json({ success:false, message:error })
 
     const new_log=new inventorylogs({
       Staff_Name,
       quantity,
-      inventory_item,
+      item: item._id,
+      inventory_item: item.name,
       purpose,
       status,
-      category,
+      category: item.category,
       Department
     })
   
 
     await new_log.save()
 
-    res.status(200).json({success:true,message:"log created successfully"})
+    res.status(200).json({success:true,message:"log created successfully",data:new_log})
   }catch(error){
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success:false, message:Object.values(error.errors).map(e => e.message).join(', ') })
+    }
     console.error(error)
     res.status(500).json({success:false,message:"log creation unsuccessfully"})
   }
 })
 
-router.get("/",async(req,res)=>{
+router.get("/",auth,async(req,res)=>{
   try{
         const {page,skip,limit}=getPagination(req)
         
-        const filter={}
+        const filter=categoryFilterFor(req.user, req.user?.Department)
         
           
   
       const [total,items] = await Promise.all([
         inventorylogs.countDocuments(filter),
         inventorylogs.find(filter)
-        .sort({ lastUpdated: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .lean()
         .skip(skip)
         .limit(limit)
@@ -75,28 +132,36 @@ router.get("/",async(req,res)=>{
   
 })
 
-router.put("/:id",csrfProtection,async(req,res)=>{
+router.put("/:id",auth,csrfProtection,async(req,res)=>{
    try{
     const id=req.params.id
-    const {Staff_Name, quantity, inventory_item,purpose ,status,category,Department}=req.body
+    const {Staff_Name, quantity, item: itemId, purpose ,status,Department}=req.body
 
+    if (!mongoose.isValidObjectId(id)) return res.status(404).json({success:false, message:"log not found"})
     const inventory_log_item=await inventory_logs.findById(id)
+    if (!inventory_log_item) return res.status(404).json({success:false, message:"log not found"})
+
     if (Staff_Name){
       inventory_log_item.Staff_Name=Staff_Name
     }
     if(quantity){
       inventory_log_item.quantity=quantity
     }
-    if(inventory_item){
-
-      inventory_log_item.inventory_item=inventory_item
-    }else if(status){
-      inventory_log_item.status=status
-    }else if(purpose){
-      inventory_log_item.purpose=purpose
+    // Changing the item re-copies its name and category from the inventory
+    // list. Leaving it out keeps the log's current item (older logs that
+    // only have a typed name keep that name).
+    if(itemId){
+      const { item, error } = await findInventoryItem(itemId)
+      if (error) return res.status(400).json({ success:false, message:error })
+      inventory_log_item.item=item._id
+      inventory_log_item.inventory_item=item.name
+      inventory_log_item.category=item.category
     }
-    if (category){
-      inventory_log_item.category=category
+    if(status){
+      inventory_log_item.status=status
+    }
+    if(purpose!==undefined){
+      inventory_log_item.purpose=purpose
     }
     if(Department){
       
@@ -104,15 +169,18 @@ router.put("/:id",csrfProtection,async(req,res)=>{
     }
 
     await inventory_log_item.save()
-    res.status(200).json({success:true, message:"update was successful"})
+    res.status(200).json({success:true, message:"update was successful", data:inventory_log_item})
 
    }catch(error){
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success:false, message:Object.values(error.errors).map(e => e.message).join(', ') })
+    }
       console.error("error originated from inventory route PUT",error)
       res.status(500).json({success:false, message:"update was unsuccessful"})
    }
 })
 
-router.delete("/:id",csrfProtection,async(req,res)=>{
+router.delete("/:id",auth,csrfProtection,async(req,res)=>{
     try{
         const DeletedInventoryLog=await inventorylogs.findByIdAndDelete(req.params.id)
         
@@ -132,33 +200,17 @@ router.get('/:Department', auth, async (req, res) => {
     try {
         const {page,limit,skip}=getPagination(req);
         const {Department}=req.params
-        const filter={}
+        const filter=applyLogFilters(categoryFilterFor(req.user, Department), req.query)
 
-        if (Department==="HSE_dep"){
-            filter.category="HSE_materials"
-        }else if(Department==="Environmental_lab_dep"){
-            filter.category="lab_items"
-        }else if(Department==="Administration"){
-            filter.category="Office_items"
-        }
-       
-
-
-        
-      
-  
       const [total,items] = await Promise.all([
         inventory_logs.countDocuments(filter),
         inventory_logs.find(filter)
-        .sort({ lastUpdated: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .lean()
         .skip(skip)
         .limit(limit)
     
     ]);
-      if(!items){
-        res.status(404).json({success:false,message:"no  items available"})
-      }
   
         res.json({ success: true, data: items,Pagination:getPagingData(total,page,limit) });
     } catch (err) {
@@ -168,29 +220,24 @@ router.get('/:Department', auth, async (req, res) => {
 });
 
 
-router.post("/export", async(req,res)=>{
+router.post("/export", auth, async(req,res)=>{
     try{
         const {startDate,endDate, status,filename, category}=req.body
 
-        const query={
-            createdAt:{
-                $gte:new Date(startDate),
-                $lte:new Date(endDate)
-            }
+        const start=new Date(startDate)
+        const end=new Date(endDate)
+        if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+          return res.status(400).json({ success:false, message:'Pick a valid date range' })
         }
-   
-        if (status &&  status!=="All"){
-            query.status=status
-        }
-        if (category && category!=="All"){
-          query.category=category
-        }
+        // The picker sends the end day at midnight: include that whole day.
+        end.setHours(23,59,59,999)
 
-        const current_inventory_log=await inventory_logs.find(query)
-        if (filename && typeof filename==="string"){
+        const query=applyLogFilters(categoryFilterFor(req.user, req.user?.Department), { status, category })
+        query.createdAt={ $gte:start, $lte:end }
 
-          const sanitizedFileName=filename.replace(/[^a-zA-Z0-9-_]/g,'_');
-        }
+        const current_inventory_log=await inventory_logs.find(query).sort({ createdAt: -1 })
+        const sanitizedFileName=(typeof filename==="string" && filename.trim()
+          ? filename.trim() : 'inventory_logs').replace(/[^a-zA-Z0-9-_]/g,'_')
         const timestamp=Date.now()
      
 

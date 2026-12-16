@@ -10,8 +10,16 @@ const InventoryLogsSchema= new Schema({
     quantity:{
         type:Number
     },
+    // The item's name, copied from the inventory list when the log is saved.
+    // Older logs only have this free-text name and no `item` link.
     inventory_item:{
         type:String,
+    },
+    // The inventory item this log is for.
+    item:{
+        type:Schema.Types.ObjectId,
+        ref:'InventoryItem',
+        index:true,
     },
     purpose:{
         type:String

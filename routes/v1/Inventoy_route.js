@@ -5,6 +5,7 @@ const auth= require('../../middlewares/check-auth');
 const InventoryItem = require('../../models/inventory');
 const Activity=require("../../models/Activity");
 const { getPagination, getPagingData } = require('../../Global_Functions/pagination');
+const { categoryFilterFor } = require('../../constants/inventory.constants');
 
 
 function generateSKU(name) {
@@ -31,15 +32,7 @@ router.get('/:Department', auth, async (req, res) => {
     try {
         const {page,limit,skip}=getPagination(req);
         const {Department}=req.params
-        const filter={}
-       
-        if (Department==="HSE_dep"){
-              filter.category="HSE_materials"
-        }else if(Department==="Environmental_lab_dep"){
-              filter.category="lab_items"
-        }else if(Department==="Administration"){
-            filter.category="Office_items"
-        }
+        const filter=categoryFilterFor(req.user, Department)
        
 
 
@@ -49,7 +42,7 @@ router.get('/:Department', auth, async (req, res) => {
       const [total,items] = await Promise.all([
         InventoryItem.countDocuments(filter),
         InventoryItem.find(filter)
-        .sort({ lastUpdated: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .lean()
         .skip(skip)
         .limit(limit)
