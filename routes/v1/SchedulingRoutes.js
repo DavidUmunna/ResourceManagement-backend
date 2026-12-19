@@ -6,6 +6,10 @@ const mongoose=require("mongoose")
 const auth=require("../../middlewares/check-auth")
 const DisbursementSchedule=require("../../models/DisbursementSchedule")
 const { getPagination, getPagingData } = require("../../Global_Functions/pagination")
+
+// Every scheduling route needs a signed-in user (purchase orders, schedules, payment details,
+// MD review). The per-route `auth` on POST/DELETE below is now redundant but harmless.
+router.use(auth)
 // Get approved purchase orders
 router.get('/purchase-orders', async (req, res) => {
   const { status } = req.query;

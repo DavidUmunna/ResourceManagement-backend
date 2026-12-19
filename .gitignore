@@ -71,3 +71,5 @@ google-service-account-gcs.json
 
 
 DavidUmunnnaKey1
+# Redis snapshot (Redis saves it in this folder)
+dump.rdb

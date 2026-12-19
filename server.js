@@ -17,7 +17,6 @@ const { runStartupSeeds } = require("./services/startupSeeds.service");
 const cspmiddleware=require("./middlewares/csp")
 const auth=require("./middlewares/check-auth")
 const redis = require("redis");
-
 // Route imports
 const UserSchema=require('./models/users_')
 const uploadRoutes = require("./routes/v1/fileupload");
@@ -54,6 +53,7 @@ const PaymentDetails=require("./routes/v1/PaymentRoute")
 const FileTrack=require("./routes/v2/FileTracking")
 const ComplianceLog=require("./routes/v2/ComplianceLog")
 const leaveRoutes=require("./routes/v2/leave.routes")
+const approvalSettingsRoutes=require("./routes/v2/approvalSettings.routes")
 const taskV2Routes=require("./routes/v2/task.routes")
 const kpiRoutes=require("./routes/v2/kpi.routes")
 const TenderRoutes = require("./routes/v1/tender")
@@ -66,7 +66,7 @@ const { FeedbackService } = require('./services/FeedbackService');
 const FeedbackRepository  = require('./repositories/FeedbackRepository');
 const { FeedbackValidator } = require('./services/validation/FeedbackValidator');
 const { EmailNotificationService } = require('./services/NotificationService');
-const { errorHandler } = require('./middlewares/errorHandler');
+const { errorHandler, notFound } = require('./middlewares/errorHandler');
 const { check } = require("./controllers/compliance.controller");
 const { handleCspReport } = require("./controllers/cspReport.controller");
 // Initialize Express
@@ -136,6 +136,7 @@ app.use("/api/paymentdetails",PaymentDetails)
 app.use("/api/v2/filetrack",FileTrack)
 app.use("/api/v2/compliance",ComplianceLog)
 app.use("/api/v2/leave",leaveRoutes)
+app.use("/api/v2/approval-settings",approvalSettingsRoutes)
 app.use("/api/v2/tasks",taskV2Routes)
 app.use("/api/v2/performance",kpiRoutes)
 app.use("/api/tenders", TenderRoutes)
@@ -215,13 +216,9 @@ app.use((req, res, next) => {
   const isUnsafeMethod = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
   
   
+  // csurf reports a bad token through next(err), not by throwing: errorHandler (mounted last) turns it into a 403
   if (isUnsafeMethod && !isExcludedPath) {
-    try {
-      return csrfProtection(req, res, next);
-    } catch (err) {
-      console.error('CSRF check failed:', err.message);
-      return res.status(403).json({ error: 'Forbidden - CSRF validation failed' });
-    }
+    return csrfProtection(req, res, next);
   }
   next();
 })
@@ -287,7 +284,9 @@ app.post('/api/save-token', auth, saveNotificationTokenHandler);
 
 app.post('/csp-report', handleCspReport)
 
-// default response is already handled by GET "/" above
+// Nothing matched: JSON 404. Then errors from everything above (including the CSRF check) as JSON.
+app.use(notFound);
+app.use(errorHandler);
 
 // Start server
 const PORT = process.env.PORT || 3001;

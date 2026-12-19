@@ -35,6 +35,18 @@ const { sendPushNotification } = require("../../Global_Functions/firebasePushNot
 const followUpController = require("../../controllers/v1.controllers/requestFollowUp.controllers");
 const { createPurchaseOrder, precheckPurchaseOrder, releasePrecheck } = require("../../services/purchaseOrderCreate.service");
 const { cascadeDeleteFile } = require("../../services/attachmentCleanup.service");
+const { parseOrderFilters, withOrderFilters } = require("../../services/orderSearch.service");
+const { waitingForEarlierSteps, afterApproval } = require("../../services/approvalSteps.service");
+
+// Requests-page filters (?search=&status=&dateFrom=&dateTo=) for the order lists: parsed once into
+// req.orderFilters, or a 400 when a value is invalid. Handlers narrow their own query with them.
+const orderListFilters = (req, res, next) => {
+  const { filters, error } = parseOrderFilters(req.query);
+  if (error) return res.status(400).json({ message: error });
+  req.orderFilters = filters;
+  next();
+};
+const hasOrderFilters = (f = {}) => Boolean(f.search || f.status || f.dateFrom || f.dateTo);
 
 // ── Request follow-ups (nudge a pending request without duplicating it) ──────
 // Static /followups/* before the generic /:id routes.
@@ -298,7 +310,7 @@ router.get('/analytics/purchase-orders/by-department', auth, poAnalyticsControll
 router.get('/analytics/purchase-orders/by-status', auth, poAnalyticsController.getSpendByStatus);
 router.get('/analytics/purchase-orders/spend-summary', auth, poAnalyticsController.getSpendSummary);
 router.get('/unresolvedorders',auth,RequestController.UnresolvedOrders)
-router.get("/accounts", auth,async (req, res) => {
+router.get("/accounts", auth, orderListFilters, async (req, res) => {
   try {
     const { page, limit, skip } = getPagination(req);
     const query = { $expr: {
@@ -328,9 +340,10 @@ router.get("/accounts", auth,async (req, res) => {
  
     //const isAdmin= req.user.role==="admin"
     
+   const searchedQuery = await withOrderFilters(query, req.orderFilters);
    const [total, orders] = await Promise.all([
-           PurchaseOrder.countDocuments(query),
-           PurchaseOrder.find(query).populate("staff", "-password -__v -role -canApprove -NotificationToken ")
+           PurchaseOrder.countDocuments(searchedQuery),
+           PurchaseOrder.find(searchedQuery).populate("staff", "-password -__v -role -canApprove -NotificationToken ")
            .populate("PendingApprovals.Reviewer")
            .populate("EditedBy")
              .sort({ createdAt: -1 })
@@ -385,7 +398,7 @@ router.get("/accounts", auth,async (req, res) => {
     }
   });
 // Get all purchase orders
-router.get("/", auth,monitorLogger,async (req, res) => {
+router.get("/", auth,monitorLogger, orderListFilters, async (req, res) => {
   try {
     const {role}=req.query
     const { page, limit, skip } = getPagination(req);
@@ -429,6 +442,9 @@ router.get("/", auth,monitorLogger,async (req, res) => {
     if (req.query.mine === "true") {
       queryWithApprovals = { staff: req.user.userId };
     }
+
+    // Search box, status and date range: narrow the list above (never widen it)
+    queryWithApprovals = await withOrderFilters(queryWithApprovals, req.orderFilters);
 
     // Deep-link focus: jump to the page that actually contains a given order, so a
     // "Open request →" link always lands on it regardless of how deep it is. We
@@ -480,7 +496,7 @@ router.get("/", auth,monitorLogger,async (req, res) => {
 });
 
 
-router.get('/department', auth, async (req, res) => {
+router.get('/department', auth, orderListFilters, async (req, res) => {
   try {
     const { Department } = req.query;
     const { page, limit, skip } = getPagination(req);
@@ -497,6 +513,7 @@ router.get('/department', auth, async (req, res) => {
     const Managers=["Waste Management Manager","Contracts_manager",
     "Financial_manager","Environmental_lab_manager","Facility Manager"]
     const subordinates=["Facility Manager","Waste Management Supervisor","lab_supervisor"]
+    query = await withOrderFilters(query, req.orderFilters);
     const allOrders = await PurchaseOrder.find(query)
       .populate("staff", "Department email name role").populate("products","name quantity price")
       .populate("PendingApprovals.Reviewer")
@@ -552,7 +569,7 @@ router.get('/department', auth, async (req, res) => {
 
 
 //if user not admin order.Approvals is removed from document
-router.get("/:id", auth,async (req, res) => {
+router.get("/:id", auth, orderListFilters, async (req, res) => {
   try {
       const { id } = req.params;
        const { page, limit, skip } = getPagination(req);
@@ -562,12 +579,20 @@ router.get("/:id", auth,async (req, res) => {
     if (!id) {
       return res.status(400).json({ error: "Email is required" });
     }
-    
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: "Invalid user ID" });
+    }
+    // Your own requests, or anyone's for the roles with full access to requests
+    if (String(id) !== String(req.user.userId) && !global.includes(req.user.role)) {
+      return res.status(403).json({ error: "You can only view your own requests" });
+    }
 
-    // Fetch user orders
+    // Fetch user orders (narrowed by the search box, status and dates when given)
+  const filtered = hasOrderFilters(req.orderFilters);
+  const userQuery = await withOrderFilters({ staff: id }, req.orderFilters);
   const [total, userorders] = await Promise.all([
-            PurchaseOrder.countDocuments({staff:id}),
-            PurchaseOrder.find({staff:id})
+            PurchaseOrder.countDocuments(userQuery),
+            PurchaseOrder.find(userQuery)
           .sort({ createdAt: -1 })
           .skip(skip)
           .limit(limit)
@@ -584,7 +609,8 @@ router.get("/:id", auth,async (req, res) => {
       return plainOrder
     })))
 
-    if (!userorders.length) {
+    // A filtered list with no matches is an empty page, not "this user has no orders"
+    if (!userorders.length && !filtered) {
       return res.status(404).json({ message: "No orders found for this user" });
     }
 
@@ -1532,6 +1558,10 @@ router.put("/:id/approve", auth, async (req, res) => {
     if (!pendingApprovalsids.includes(user.userId.toString())){
       return res.status(403).json({ message: 'You are not authorized to approve this  requests' });
     }
+    // Extra steps (3-6) act in order; Levels 1 and 2 are not affected
+    if (waitingForEarlierSteps(order.PendingApprovals, user.userId)) {
+      return res.status(403).json({ message: 'Waiting for earlier approval steps' });
+    }
     let SavedSignature
    
     // Add new approval
@@ -1551,10 +1581,9 @@ router.put("/:id/approve", auth, async (req, res) => {
 
     
    
+    // They come off the chain; in an extra step (3-6) their approval completes the whole step
     if (order.PendingApprovals && order.PendingApprovals.length > 0) {
-      order.PendingApprovals = order.PendingApprovals.filter(
-        user => user.Reviewer.toString() !== approvingUser._id.toString()
-      );
+      order.PendingApprovals = afterApproval(order.PendingApprovals, approvingUser._id);
     }
 
     // A maintenance order is "fully approved" once every required approver has
@@ -1674,6 +1703,9 @@ router.put("/:id/reject", auth,twoFactorVerify, async (req, res) => {
 
     if (!pendingApprovalsids.includes(user.userId.toString())){
       return res.status(403).json({ message: 'You are not authorized to Reject this  requests' });
+    }
+    if (waitingForEarlierSteps(order.PendingApprovals, user.userId)) {
+      return res.status(403).json({ message: 'Waiting for earlier approval steps' });
     }
 
     // Add new rejection (keeping any previous decisions)

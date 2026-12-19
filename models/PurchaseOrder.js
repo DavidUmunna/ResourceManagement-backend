@@ -19,7 +19,8 @@ const PurchaseOrderSchema = new Schema({
   PendingApprovals: [
   {
     Reviewer: { type: Schema.Types.ObjectId, ref: "user", required: false },
-    Level: { type: Number, enum: [1, 2, 3, 4], required: false }
+    // 1 department, 2 company-wide, 3-6 extra steps (see services/approvalSteps.service.js)
+    Level: { type: Number, enum: [1, 2, 3, 4, 5, 6], required: false }
   }
   ],
   products: [{name: { type: String }, 

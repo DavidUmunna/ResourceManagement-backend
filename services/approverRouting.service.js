@@ -15,6 +15,9 @@
 
 const User = require('../models/users_');
 const PurchaseOrder = require('../models/PurchaseOrder');
+const ApprovalRule = require('../models/ApprovalRule');
+const { LEVEL2_KEY } = ApprovalRule;
+const { FIRST_ANY_ONE_LEVEL, MAX_EXTRA_STEPS } = require('./approvalSteps.service');
 
 const SECOND_LEVEL_ROLES = ['human_resources', 'internal_auditor'];
 const MANAGER_ROLES = [
@@ -52,13 +55,47 @@ async function computeApprovers({ requester, targetDepartment }) {
     .filter((u) => String(u._id) !== requesterId);
   const available = candidates.filter((u) => u.WorkStatus !== ON_LEAVE);
 
-  const departmental = available.filter((u) => {
-    // A Facility Manager does not approve a Waste Management Manager's request.
-    if (requester.role === 'Waste Management Manager' && u.role === 'Facility Manager') return false;
-    const isDepartmentManager = u.Department === department && MANAGER_ROLES.includes(u.role);
-    return isDepartmentManager || SECOND_LEVEL_ROLES.includes(u.role);
-  });
-  if (departmental.length) return { pendingApprovals: toPendingApprovals(departmental), route: 'department' };
+  // Approval settings (global admins): a department's own approver list and the company-wide
+  // Level 2 list replace the role-based choice below. Without them, routing is unchanged.
+  const [deptRule, level2Rule] = await Promise.all([
+    ApprovalRule.findOne({ key: department }).lean(),
+    ApprovalRule.findOne({ key: LEVEL2_KEY }).lean(),
+  ]);
+  const listed = (rule) => {
+    const ids = new Set((rule.approvers || []).map(String));
+    return (u) => ids.has(String(u._id));
+  };
+
+  const level1 = deptRule
+    ? available.filter(listed(deptRule)).filter((u) =>
+      !(deptRule.exceptions || []).some((e) => e.requesterRole === requester.role && e.approverRole === u.role))
+    : available.filter((u) => {
+      // A Facility Manager does not approve a Waste Management Manager's request.
+      if (requester.role === 'Waste Management Manager' && u.role === 'Facility Manager') return false;
+      return u.Department === department && MANAGER_ROLES.includes(u.role);
+    });
+  const level2 = level2Rule
+    ? available.filter(listed(level2Rule))
+    : available.filter((u) => SECOND_LEVEL_ROLES.includes(u.role));
+
+  // Extra steps after Level 2 (Levels 3-6, one approval each). The department's exceptions apply,
+  // and someone already in an earlier step is not asked again; a step left with nobody is skipped.
+  const notExcepted = (u) => !(deptRule?.exceptions || []).some((e) => e.requesterRole === requester.role && e.approverRole === u.role);
+  const extraSteps = (deptRule?.extraSteps || []).slice(0, MAX_EXTRA_STEPS)
+    .map((step) => available.filter(listed(step)).filter(notExcepted));
+
+  if (level1.length || level2.length || extraSteps.some((s) => s.length)) {
+    const taken = new Set(level1.map((u) => String(u._id)));
+    const pendingApprovals = level1.map((u) => ({ Reviewer: u._id, Level: 1 }));
+    const add = (people, Level) => people.forEach((u) => {
+      if (taken.has(String(u._id))) return;
+      taken.add(String(u._id));
+      pendingApprovals.push({ Reviewer: u._id, Level });
+    });
+    add(level2, 2);
+    extraSteps.forEach((people, i) => add(people, FIRST_ANY_ONE_LEVEL + i));
+    return { pendingApprovals, route: 'department' };
+  }
 
   if (available.length) return { pendingApprovals: toPendingApprovals(available), route: 'company' };
 
