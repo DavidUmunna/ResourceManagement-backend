@@ -310,23 +310,41 @@ router.get('/analytics/purchase-orders/by-department', auth, poAnalyticsControll
 router.get('/analytics/purchase-orders/by-status', auth, poAnalyticsController.getSpendByStatus);
 router.get('/analytics/purchase-orders/spend-summary', auth, poAnalyticsController.getSpendSummary);
 router.get('/unresolvedorders',auth,RequestController.UnresolvedOrders)
+// Accounts' request list.
+//   default        orders with at least two approvals
+//   ?view=partial  orders with at least one approval and no rejection that are either still
+//                  waiting on other approvers (these may also be in the default list once they
+//                  have two approvals), or approved by only one person (a one-approver chain is
+//                  fully approved after a single approval, so the default list never shows it).
+//                  Accounts staff (and super admins) only.
+const ACCOUNTS_VIEW_ROLES = ['Accountant', 'Financial_manager', ...SUPER_ADMIN_ROLES];
+const ACCOUNTS_VIEW_DEPTS = ['accounts_dep', 'Accounts'];
+const approvedDecisions = {
+  $size: { $filter: { input: { $ifNull: ["$Approvals", []] }, as: "a", cond: { $eq: ["$$a.status", "Approved"] } } },
+};
+
 router.get("/accounts", auth, orderListFilters, async (req, res) => {
   try {
+    const { view } = req.query;
+    if (view !== undefined && view !== "partial") {
+      return res.status(400).json({ message: "view must be partial" });
+    }
+    const partial = view === "partial";
+    if (partial && !ACCOUNTS_VIEW_ROLES.includes(req.user.role) && !ACCOUNTS_VIEW_DEPTS.includes(req.user.Department)) {
+      return res.status(403).json({ message: "Only accounts staff can view partially approved requests" });
+    }
+
     const { page, limit, skip } = getPagination(req);
-    const query = { $expr: {
-        $gte: [
-          {
-            $size: {
-              $filter: {
-                input: "$Approvals",
-                as: "admin",
-                cond: { $eq: ["$$admin.status", "Approved"] }
-              }
-            }
-          },
-          2
-        ]
-      }};
+    const query = partial
+      ? {
+          $expr: { $gte: [approvedDecisions, 1] },
+          "Approvals.status": { $ne: "Rejected" },      // nobody has rejected it
+          $or: [
+            { "PendingApprovals.0": { $exists: true } }, // someone still has to approve
+            { $expr: { $lt: [approvedDecisions, 2] } },  // or only one approval: not in the default list
+          ],
+        }
+      : { $expr: { $gte: [approvedDecisions, 2] } };
 
     
   
@@ -368,7 +386,7 @@ router.get("/accounts", auth, orderListFilters, async (req, res) => {
       Pagination:getPagingData(total,page,limit)});
   } catch (error) {
     console.error(error)
-    //res.status(500).json({ message: "Server error", error });
+    res.status(500).json({ message: "Server error" });
   }
 });
   router.get("/all", auth,monitorLogger,async (req, res) => {

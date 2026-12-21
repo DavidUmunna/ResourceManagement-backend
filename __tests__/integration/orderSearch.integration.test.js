@@ -196,6 +196,69 @@ describe('search never widens what a role can see', () => {
   });
 });
 
+// ── Accounts: partially approved requests (?view=partial) ────────────────────
+
+describe('GET /api/orders/accounts?view=partial', () => {
+  const stillPending = () => ({ PendingApprovals: [{ Reviewer: new mongoose.Types.ObjectId(), Level: 2 }] });
+  const ONE_APPROVAL = { Approvals: [{ status: 'Approved' }] };
+
+  beforeAll(() => {
+    session('accountsstaff', { _id: new mongoose.Types.ObjectId(), role: 'staff', email: 's@test.com', Department: 'accounts_dep' });
+    session('finmanager', { _id: new mongoose.Types.ObjectId(), role: 'Financial_manager', email: 'f@test.com', Department: 'Administration' });
+  });
+
+  it('lists approved-but-not-in-the-default-list requests: still waiting on someone, or approved by only one person', async () => {
+    await makeOrder(jane, 'One of two', { ...ONE_APPROVAL, ...stillPending() });
+    await makeOrder(jane, 'Two of three', { ...TWO_APPROVALS, ...stillPending() });
+    await makeOrder(jane, 'Single approver, done', { ...ONE_APPROVAL, PendingApprovals: [], status: 'Approved' });
+    await makeOrder(jane, 'Not started', stillPending());
+    await makeOrder(jane, 'Two approvers, done', { ...TWO_APPROVALS, PendingApprovals: [], status: 'Approved' });
+    await makeOrder(jane, 'Rejected midway', { Approvals: [{ status: 'Approved' }, { status: 'Rejected' }], ...stillPending() });
+    await makeOrder(jane, 'Rejected after one', { Approvals: [{ status: 'Approved' }, { status: 'Rejected' }], PendingApprovals: [] });
+
+    const res = await get('/api/orders/accounts', 'accounts', { view: 'partial' });
+
+    expect(res.status).toBe(200);
+    expect(titles(res)).toEqual(['One of two', 'Single approver, done', 'Two of three']);
+    expect(res.body.Pagination.total).toBe(3);
+  });
+
+  it('still applies the search box', async () => {
+    await makeOrder(jane, 'Partial toner', { ...ONE_APPROVAL, ...stillPending() });
+    await makeOrder(jane, 'Partial gloves', { ...ONE_APPROVAL, ...stillPending() });
+
+    const res = await get('/api/orders/accounts', 'accounts', { view: 'partial', search: 'toner' });
+
+    expect(titles(res)).toEqual(['Partial toner']);
+  });
+
+  it('is for accounts staff and super admins only', async () => {
+    await makeOrder(jane, 'One of two', { ...ONE_APPROVAL, ...stillPending() });
+
+    expect((await get('/api/orders/accounts', 'jane', { view: 'partial' })).status).toBe(403);
+    expect((await get('/api/orders/accounts', 'wmmanager', { view: 'partial' })).status).toBe(403);
+    expect((await get('/api/orders/accounts', 'accountsstaff', { view: 'partial' })).status).toBe(200); // accounts department
+    expect((await get('/api/orders/accounts', 'finmanager', { view: 'partial' })).status).toBe(200);    // finance role
+    expect((await get('/api/orders/accounts', 'admin', { view: 'partial' })).status).toBe(200);         // super admin
+  });
+
+  it('refuses an unknown view with 400', async () => {
+    const res = await get('/api/orders/accounts', 'accounts', { view: 'everything' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.message).toMatch(/view must be partial/);
+  });
+
+  it('leaves the default accounts list as it was (two or more approvals)', async () => {
+    await makeOrder(jane, 'One of two', { ...ONE_APPROVAL, ...stillPending() });
+    await makeOrder(jane, 'Two of three', { ...TWO_APPROVALS, ...stillPending() });
+
+    const res = await get('/api/orders/accounts', 'accounts');
+
+    expect(titles(res)).toEqual(['Two of three']);
+  });
+});
+
 // ── Status and date range run on the server too ──────────────────────────────
 
 const setCreatedAt = (order, y, m, d, h = 10) =>
