@@ -1,6 +1,7 @@
 const leaveRepository = require('../repositories/leave.repository');
 const User = require('../models/users_');
 const { syncUserWorkStatus } = require('./leaveWorkStatus.service');
+const leaveNotifications = require('./leaveNotifications.service');
 const {
   LeaveStatus,
   LeaveType,
@@ -426,6 +427,8 @@ exports.approveRequest = async (currentUser, requestId, comment) => {
       $push: { approvals: { $each: [sig, ...next.skipped] } },
     });
     if (!updated) throw new Error('NOT_PENDING');
+    // Email whoever signs the next step (never throws; the emails go out in the background)
+    await leaveNotifications.notifyNextApprovers(updated, sig);
     return { data: updated };
   }
 
@@ -685,6 +688,8 @@ exports.setAllowanceDue = async (currentUser, requestId, amount) => {
     { $set: set },
   );
   if (!updated) throw new Error('ALLOWANCE_ALREADY_PAID');
+  // Finance pays it: tell them it's due, changed or withdrawn (never throws)
+  await leaveNotifications.notifyAllowanceChange(updated, request.allowance?.amount ?? null, me?.name);
   return { data: updated };
 };
 

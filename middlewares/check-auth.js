@@ -1,6 +1,7 @@
 const express = require("express");
 const redis = require("redis");
 const cookieParser = require("cookie-parser");
+const { recordActivity } = require("../services/usageTracking.service");
 
 const router = express.Router();
 
@@ -11,9 +12,9 @@ router.use(cookieParser()); // Ensure this is added in your main app.js
 
 router.use(async (req, res, next) => {
   try {
+    // Not logged: a session ID works like a password for as long as the session lasts
     const sessionId = req.cookies.sessionId
-    console.log("Checking session ID:", sessionId);
-    
+
     if (!sessionId) {
       return res.status(401).json({
         authenticated: false,
@@ -36,7 +37,9 @@ router.use(async (req, res, next) => {
     await redisClient.expire(`session:${sessionId}`, 1200); // Extend 15 min TTL
 
     req.user = user;
-     
+    // "Last active" for the App Usage page; throttled, and never delays or fails the request
+    recordActivity(user.userId);
+
     next();
   } catch (error) {
     console.error("Error in Redis auth middleware:", error);

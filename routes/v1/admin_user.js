@@ -6,6 +6,7 @@ const {v4:uuidv4}=require("uuid")
 const { rateLimit } = require('express-rate-limit');
 const redis = require('redis');
 const leaveRepository = require('../../repositories/leave.repository');
+const { recordSignIn } = require('../../services/usageTracking.service');
 const redisClient = redis.createClient({
   socket: {
     host: "127.0.0.1", // or "localhost"
@@ -62,7 +63,9 @@ router.post('/login', loginRateLimiter, async (req, res) => {
       'EX',
       1200 // 15 minutes TTL
     );
-    console.log("session  Id :"+user_data.name+" :"+sessionId)
+    // The session ID is not logged: it works like a password while the session lasts.
+    // For the App Usage page; never throws, so a tracking problem can't block a sign-in.
+    await recordSignIn(user_data._id);
     res.cookie("sessionId", sessionId, {
       httpOnly: true,
       maxAge: 20 * 60 * 1000, // 15 minutes
