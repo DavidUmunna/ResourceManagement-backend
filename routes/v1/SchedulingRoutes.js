@@ -6,6 +6,17 @@ const mongoose=require("mongoose")
 const auth=require("../../middlewares/check-auth")
 const DisbursementSchedule=require("../../models/DisbursementSchedule")
 const { getPagination, getPagingData } = require("../../Global_Functions/pagination")
+const { orderNairaRate } = require("../../services/exchangeRate.service")
+
+// A request's amount in naira, at the rate it kept from the day it was made, so
+// the rows add up to the schedule's naira total. A request in another currency
+// with no rate yet shows its original amount instead.
+function scheduleRowAmount(order) {
+  const amount = (order?.products || []).reduce((sum, p) => sum + p.price * p.quantity, 0)
+  const rate = orderNairaRate(order)
+  if (rate == null) return `${order?.currency} ${amount.toLocaleString()} (no naira rate yet)`
+  return Math.round(amount * rate * 100) / 100
+}
 
 // Every scheduling route needs a signed-in user (purchase orders, schedules, payment details,
 // MD review). The per-route `auth` on POST/DELETE below is now redundant but harmless.
@@ -316,11 +327,7 @@ router.get("/accounts/export-schedule/:id", async (req, res) => {
         reqItem.requestId?.Title,
         reqItem.requestId?.staff.name,
         reqItem.requestId?.staff.Department,
-        reqItem.requestId?.products.reduce(
-          (sum,product)=>(
-            sum+(product.price*product.quantity)
-          ),0
-        )
+        scheduleRowAmount(reqItem.requestId)
       ]).alignment={horizontal:"center"}
     )
     ));

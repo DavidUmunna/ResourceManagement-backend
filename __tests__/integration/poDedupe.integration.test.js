@@ -77,6 +77,7 @@ const OrderSubmissionLock = require('../../models/OrderSubmissionLock');
 const FileModel           = require('../../models/file');
 const User                = require('../../models/users_');
 const AuditLog            = require('../../models/AuditLog');
+const ExchangeRate        = require('../../models/ExchangeRate');
 const { uploadFileToCloud, deleteFileFromCloud } = require('../../googlecloudstorage.service');
 const ordersRouter = require('../../routes/v1/orders');
 const uploadRouter = require('../../routes/v1/fileupload');
@@ -130,6 +131,8 @@ beforeAll(async () => {
   await mongoose.connect(mongod.getUri());
   // Build every index (unique idempotencyKey/orderNumber, TTL) before testing.
   await Promise.all([PurchaseOrder.syncIndexes(), OrderSubmissionLock.syncIndexes(), User.syncIndexes()]);
+  // A stored rate, so non-naira orders never call the real rate provider
+  await ExchangeRate.create({ day: '2026-01-01', rates: { USD: 1500, GBP: 1900, EUR: 1600, CNY: 200 } });
 
   alice = await User.create({ name: 'Alice Staff', email: 'alice@test.com', password: 'x', Department: 'waste_management_dep' });
   bob   = await User.create({ name: 'Bob Staff',   email: 'bob@test.com',   password: 'x', Department: 'waste_management_dep' });
@@ -309,6 +312,47 @@ describe('POST /api/orders — duplicate protection', () => {
     const saved = await PurchaseOrder.findById(res.body.newOrder._id).lean();
     expect(saved.idempotencyKey).toBeUndefined();
     expect(saved.submissionFingerprint).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('saves the chosen currency, and defaults to naira when none is sent', async () => {
+    const usd = await createOrder('alice', { ...BODY, Title: 'Imported spares', currency: 'USD' }, 'cur-usd');
+    const none = await createOrder('alice', BODY, 'cur-none');
+
+    expect(usd.status).toBe(201);
+    expect(none.status).toBe(201);
+    expect((await PurchaseOrder.findById(usd.body.newOrder._id)).currency).toBe('USD');
+    expect((await PurchaseOrder.findById(none.body.newOrder._id)).currency).toBe('NGN');
+  });
+
+  it("keeps the day's naira rate on the order; a later rate does not change it", async () => {
+    const usd = await createOrder('alice', { ...BODY, Title: 'Imported pump', currency: 'USD' }, 'rate-usd');
+    const naira = await createOrder('alice', { ...BODY, Title: 'Local pump' }, 'rate-ngn');
+    expect((await PurchaseOrder.findById(usd.body.newOrder._id)).nairaRate).toBe(1500);
+    expect((await PurchaseOrder.findById(naira.body.newOrder._id)).nairaRate).toBe(1);
+
+    // Rates move the next day; the order keeps the rate it was created with
+    const later = await ExchangeRate.create({ day: '2099-01-01', rates: { USD: 3000, GBP: 3500, EUR: 3200, CNY: 400 } });
+    expect((await PurchaseOrder.findById(usd.body.newOrder._id)).nairaRate).toBe(1500);
+    await ExchangeRate.deleteOne({ _id: later._id });
+  });
+
+  it('rejects an unsupported currency with 400 and creates nothing', async () => {
+    const res = await createOrder('alice', { ...BODY, currency: 'XYZ' }, 'cur-bad');
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_CURRENCY');
+    expect(await PurchaseOrder.countDocuments()).toBe(0);
+  });
+
+  it('the same items priced in another currency are not a duplicate', async () => {
+    const naira = await createOrder('alice', BODY, 'cur-a');
+    const dollars = await createOrder('alice', { ...BODY, currency: 'USD' }, 'cur-b');
+    const nairaAgain = await createOrder('alice', { ...BODY, currency: 'NGN' }, 'cur-c');
+
+    expect(naira.status).toBe(201);
+    expect(dollars.status).toBe(201);
+    // Explicit NGN is the same content as no currency
+    expect(nairaAgain.status).toBe(409);
   });
 
   it('remarks/urgency changes are still the same order (409)', async () => {

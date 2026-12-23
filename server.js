@@ -11,6 +11,7 @@ require("./Global_Functions/checkExpiry");
 require("./Global_Functions/checkSkipRentalExpiry");
 require("./Global_Functions/taskReminders");
 const { runLeaveWorkStatus } = require("./Global_Functions/leaveWorkStatus");
+const { runExchangeRateCheck } = require("./Global_Functions/exchangeRates");
 // Custom modules
 const connectDB = require("./db");
 const { runStartupSeeds } = require("./services/startupSeeds.service");
@@ -101,7 +102,8 @@ app.use("/uploads", express.static(path.join("uploads")));
 // A connection failure still rejects exactly as before; seeds never throw.
 connectDB()
   .then(runStartupSeeds)
-  .then(() => runLeaveWorkStatus().catch((e) => console.error("[leave-status] startup sync failed:", e.message)));
+  .then(() => runLeaveWorkStatus().catch((e) => console.error("[leave-status] startup sync failed:", e.message)))
+  .then(() => runExchangeRateCheck().catch((e) => console.error("[exchange-rates] startup check failed:", e.message)));
 
 // Route usage
 app.use("/api/supplier", supplierRoutes);

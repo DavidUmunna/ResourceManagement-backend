@@ -37,6 +37,8 @@ const { createPurchaseOrder, precheckPurchaseOrder, releasePrecheck } = require(
 const { cascadeDeleteFile } = require("../../services/attachmentCleanup.service");
 const { parseOrderFilters, withOrderFilters } = require("../../services/orderSearch.service");
 const { waitingForEarlierSteps, afterApproval } = require("../../services/approvalSteps.service");
+const { currencySymbol, DEFAULT_CURRENCY } = require("../../constants/currency.constants");
+const { orderNairaRate, nairaRateFor } = require("../../services/exchangeRate.service");
 
 // Requests-page filters (?search=&status=&dateFrom=&dateTo=) for the order lists: parsed once into
 // req.orderFilters, or a 400 when a value is invalid. Handlers narrow their own query with them.
@@ -62,7 +64,8 @@ router.get("/:id/followups", auth, followUpController.listForOrder);
 
 // Render the purchase order into a pdfkit document
 function renderPurchaseOrderPdf(doc, order) {
-  const money = (n) => `NGN ${Number(n || 0).toLocaleString()}`;
+  // The code, not the symbol: pdfkit's built-in font has no naira sign
+  const money = (n) => `${order.currency || DEFAULT_CURRENCY} ${Number(n || 0).toLocaleString()}`;
   const staffName = order.staff?.name || order.orderedBy || "—";
   const dept = order.staff?.Department || order.Department || "—";
   const products = Array.isArray(order.products) ? order.products : [];
@@ -1173,11 +1176,11 @@ router.post("/memo",async(req,res)=>{
                   shading: { fill: "F2F2F2" }
                 }),
                 new TableCell({
-                  children: [new Paragraph({ text: "Unit Price (₦)", bold: true })],
+                  children: [new Paragraph({ text: `Unit Price (${currencySymbol(request.currency)})`, bold: true })],
                   shading: { fill: "F2F2F2" }
                 }),
                 new TableCell({
-                  children: [new Paragraph({ text: "Total (₦)", bold: true })],
+                  children: [new Paragraph({ text: `Total (${currencySymbol(request.currency)})`, bold: true })],
                   shading: { fill: "F2F2F2" }
                 })
               ]
@@ -1186,9 +1189,9 @@ router.post("/memo",async(req,res)=>{
               children: [
                 new TableCell({ children: [new Paragraph({ text: p?.name })] }),
                 new TableCell({ children: [new Paragraph({ text: p?.quantity.toString() })] }),
-                new TableCell({ children: [new Paragraph({ text: `₦${p?.price.toLocaleString()}` })] }),
-                new TableCell({ children: [new Paragraph({ 
-                  text: `₦${(p?.quantity * p?.price).toLocaleString()}` 
+                new TableCell({ children: [new Paragraph({ text: `${currencySymbol(request.currency)}${p?.price.toLocaleString()}` })] }),
+                new TableCell({ children: [new Paragraph({
+                  text: `${currencySymbol(request.currency)}${(p?.quantity * p?.price).toLocaleString()}`
                 })] })
               ]
             }))
@@ -1438,6 +1441,7 @@ router.get("/:id/pay/receipt", auth, async (req, res) => {
     const { payment, products = [] } = order;
     const totalAmount = payment.amount ||
       products.reduce((s, p) => s + (p.price || 0) * (p.quantity || 1), 0);
+    const sym = currencySymbol(order.currency);
 
     const channelLabel = {
       bank_transfer: 'Bank Transfer',
@@ -1477,7 +1481,7 @@ router.get("/:id/pay/receipt", auth, async (req, res) => {
                 ["Department:", order.staff?.Department || "—"],
                 ["Payment Reference:", payment.reference],
                 ["Payment Channel:", channelLabel],
-                ["Amount Paid:", `₦${Number(totalAmount).toLocaleString()}`],
+                ["Amount Paid:", `${sym}${Number(totalAmount).toLocaleString()}`],
                 ["Payment Date:", payment.paidAt ? new Date(payment.paidAt).toLocaleDateString("en-NG", { year: "numeric", month: "long", day: "numeric" }) : "—"],
                 ["Recorded By:", payment.paidBy?.name || "—"],
               ].map(([label, value]) =>
@@ -1506,16 +1510,16 @@ router.get("/:id/pay/receipt", auth, async (req, res) => {
                 children: [
                   new TableCell({ children: [new Paragraph({ text: "Item", bold: true })], shading: { fill: "F2F2F2" } }),
                   new TableCell({ children: [new Paragraph({ text: "Qty", bold: true })], shading: { fill: "F2F2F2" } }),
-                  new TableCell({ children: [new Paragraph({ text: "Unit Price (₦)", bold: true })], shading: { fill: "F2F2F2" } }),
-                  new TableCell({ children: [new Paragraph({ text: "Total (₦)", bold: true })], shading: { fill: "F2F2F2" } }),
+                  new TableCell({ children: [new Paragraph({ text: `Unit Price (${sym})`, bold: true })], shading: { fill: "F2F2F2" } }),
+                  new TableCell({ children: [new Paragraph({ text: `Total (${sym})`, bold: true })], shading: { fill: "F2F2F2" } }),
                 ],
               }),
               ...products.map(p => new TableRow({
                 children: [
                   new TableCell({ children: [new Paragraph({ text: p.name || "" })] }),
                   new TableCell({ children: [new Paragraph({ text: String(p.quantity || 0) })] }),
-                  new TableCell({ children: [new Paragraph({ text: `₦${Number(p.price || 0).toLocaleString()}` })] }),
-                  new TableCell({ children: [new Paragraph({ text: `₦${Number((p.price || 0) * (p.quantity || 1)).toLocaleString()}` })] }),
+                  new TableCell({ children: [new Paragraph({ text: `${sym}${Number(p.price || 0).toLocaleString()}` })] }),
+                  new TableCell({ children: [new Paragraph({ text: `${sym}${Number((p.price || 0) * (p.quantity || 1)).toLocaleString()}` })] }),
                 ],
               })),
             ],
@@ -1523,7 +1527,7 @@ router.get("/:id/pay/receipt", auth, async (req, res) => {
           }),
           new Paragraph({ text: "", spacing: { after: 400 } }),
           new Paragraph({
-            text: `TOTAL PAID: ₦${Number(totalAmount).toLocaleString()}`,
+            text: `TOTAL PAID: ${sym}${Number(totalAmount).toLocaleString()}`,
             heading: HeadingLevel.HEADING_2,
             alignment: AlignmentType.RIGHT,
             spacing: { after: 800 },
@@ -1623,16 +1627,29 @@ router.put("/:id/approve", auth, async (req, res) => {
     const noRejections = !order.Approvals.some(a => a.status === "Rejected");
     const fullyApproved = order.PendingApprovals.length === 0 && noRejections;
     if (order.isMaintenance && fullyApproved && !order.maintenanceExpenditureApplied) {
-      const amount = (order.products || []).reduce(
+      const orderAmount = (order.products || []).reduce(
         (sum, p) => sum + (Number(p.price) || 0) * (Number(p.quantity) || 1),
         0
       );
+      // Expenditure is kept in naira, at the rate the order kept from the day it was made
+      let rate = orderNairaRate(order);
+      if (rate == null) {
+        rate = await nairaRateFor(order.currency, order.createdAt);
+        if (rate != null) order.nairaRate = rate;
+      }
+      if (rate == null) {
+        console.error(`[exchange-rates] no ${order.currency} rate for order ${order._id}; maintenance expenditure not added yet`);
+      }
+      const amount = rate == null ? 0 : Math.round(orderAmount * rate * 100) / 100;
       if (amount > 0 && order.assetSubCategory && order.assetCategory) {
+        const foreign = order.currency && order.currency !== DEFAULT_CURRENCY
+          ? { currency: order.currency, originalAmount: orderAmount, nairaRate: rate }
+          : {};
         await AssetExpenditure.findOneAndUpdate(
           { category: order.assetCategory, subCategory: order.assetSubCategory },
           {
             $inc: { totalExpenditure: amount, orderCount: 1 },
-            $push: { entries: { order: order._id, amount, at: new Date() } },
+            $push: { entries: { order: order._id, amount, at: new Date(), ...foreign } },
           },
           { upsert: true, new: true, setDefaultsOnInsert: true }
         );

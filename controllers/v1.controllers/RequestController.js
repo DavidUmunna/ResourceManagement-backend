@@ -1,6 +1,8 @@
 const users=require("../../models/users_")
 const PurchaseOrder = require("../../models/PurchaseOrder")
 const { computeApprovers } = require("../../services/approverRouting.service")
+const { CURRENCY_CODES, isValidCurrency } = require("../../constants/currency.constants")
+const { nairaRateFor } = require("../../services/exchangeRate.service")
 const {  StaffResponseAlert,MoreInformationAlert } = require("./notification")
 //const requests=require("../models/PurchaseOrder")
 const {getPagination,getPagingData}=require("../../Global_Functions/pagination")
@@ -142,13 +144,27 @@ const UpdateExistingRequest = async (req, res) => {
   try {
     const { id } = req.params;
     const {userId}=req.user
-    const { Title, supplier, remarks, products } = req.body;
+    const { Title, supplier, remarks, products, currency } = req.body;
+
+    if (currency && !isValidCurrency(currency)) {
+      return res.status(400).json({ success: false, message: `currency must be one of ${CURRENCY_CODES.join(", ")}` });
+    }
 
     const updateform = {};
     if (Title) updateform.Title = Title;
     if (supplier) updateform.supplier = supplier;
     if (remarks) updateform.remarks = remarks;
     if (products) updateform.products = products;
+    if (currency) {
+      // A corrected currency takes the rate as at the day the order was made;
+      // an unchanged currency keeps the rate the order already has.
+      const existing = await PurchaseOrder.findById(id).select("currency createdAt").lean();
+      if (!existing) return res.status(404).json({ success: false, message: "Request not found" });
+      if ((existing.currency || "NGN") !== currency) {
+        updateform.currency = currency;
+        updateform.nairaRate = await nairaRateFor(currency, existing.createdAt);
+      }
+    }
     if (userId) updateform.EditedBy=userId;
     const updatedRequest = await PurchaseOrder.findByIdAndUpdate(
       id,

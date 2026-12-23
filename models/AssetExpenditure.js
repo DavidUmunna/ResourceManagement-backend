@@ -21,11 +21,16 @@ const AssetExpenditureSchema = new Schema({
     type: Number,
     default: 0,
   },
-  // Lightweight audit trail of contributing orders
+  // Lightweight audit trail of contributing orders. amount is always naira.
+  // For an order priced in another currency, the original amount, its
+  // currency and the naira rate the order kept are recorded too.
   entries: [{
     order:  { type: Schema.Types.ObjectId, ref: 'PurchaseOrder' },
     amount: { type: Number },
     at:     { type: Date, default: Date.now },
+    currency:       { type: String },
+    originalAmount: { type: Number },
+    nairaRate:      { type: Number },
   }],
 }, { timestamps: true });
 

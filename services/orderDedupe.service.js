@@ -16,6 +16,7 @@
  */
 const crypto = require("crypto");
 const OrderSubmissionLock = require("../models/OrderSubmissionLock");
+const { DEFAULT_CURRENCY } = require("../constants/currency.constants");
 
 const DEFAULT_WINDOW_MIN = 10;
 
@@ -28,20 +29,26 @@ function windowMinutes() {
 const norm = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 
 /**
- * Content fingerprint. Includes staff, supplier, Title and each product's
- * name/quantity/price (order-independent). Deliberately excludes remarks,
- * urgency, attachments and timestamps: a resubmission with a fixed typo in the
- * remarks is still the same order.
+ * Content fingerprint. Includes staff, supplier, Title, currency and each
+ * product's name/quantity/price (order-independent). Deliberately excludes
+ * remarks, urgency, attachments and timestamps: a resubmission with a fixed
+ * typo in the remarks is still the same order.
+ *
+ * Currency is only added when it is not naira, so naira fingerprints are the
+ * same as before currencies existed and recent orders still match.
  */
-function makeFingerprint({ staff, supplier, Title, products = [] } = {}) {
+function makeFingerprint({ staff, supplier, Title, products = [], currency } = {}) {
   const list = Array.isArray(products) ? products : [];
   const items = list
     .map((p) => `${norm(p?.name)}|${Number(p?.quantity)}|${Number(p?.price)}`)
     .sort()
     .join(";");
+  const parts = [String(staff), norm(supplier), norm(Title), items];
+  const code = String(currency || DEFAULT_CURRENCY).toUpperCase();
+  if (code !== DEFAULT_CURRENCY) parts.push(code);
   return crypto
     .createHash("sha256")
-    .update([String(staff), norm(supplier), norm(Title), items].join("#"))
+    .update(parts.join("#"))
     .digest("hex");
 }
 

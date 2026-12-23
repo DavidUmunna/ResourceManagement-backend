@@ -904,6 +904,23 @@ describe('PUT /api/orders/:id/approve — maintenance expenditure', () => {
     expect(order.maintenanceExpenditureApplied).toBe(true);
   });
 
+  it('adds a foreign-currency order in naira, at the rate the order kept', async () => {
+    const order = makeApproveOrder({ currency: 'USD', nairaRate: 1500 });
+    PurchaseOrder.findById = jest.fn().mockResolvedValue(order);
+
+    const res = await request(buildApp())
+      .put('/api/orders/order-001/approve')
+      .set('Cookie', ['sessionId=s1'])
+      .send({ adminName: 'Admin User' });
+
+    expect(res.status).toBe(200);
+    const [, update] = AssetExpenditure.findOneAndUpdate.mock.calls[0];
+    // $1000 × 2 = $2000, at ₦1500 = ₦3,000,000
+    expect(update.$inc.totalExpenditure).toBe(3000000);
+    expect(update.$push.entries).toMatchObject({ amount: 3000000, currency: 'USD', originalAmount: 2000, nairaRate: 1500 });
+    expect(order.maintenanceExpenditureApplied).toBe(true);
+  });
+
   it('does NOT record expenditure when approvers are still pending', async () => {
     // Two required approvers; only one approves → not fully approved
     const order = makeApproveOrder({

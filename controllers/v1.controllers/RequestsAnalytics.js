@@ -1,5 +1,6 @@
 // controllers/poAnalyticsController.js
 const PurchaseOrder = require('../../models/PurchaseOrder');
+const { nairaRateExpr, orderNairaRate } = require('../../services/exchangeRate.service');
 const mongoose=require("mongoose")
 exports.getPOAnalytics = async (req, res) => {
   try {
@@ -128,7 +129,8 @@ pipeline.push({
       }
     },
     count: { $sum: 1 },
-    totalValue: { $sum: { $sum: "$products.price" } },
+    // In naira: each order at the rate it kept from the day it was made
+    totalValue: { $sum: { $multiply: [{ $sum: "$products.price" }, nairaRateExpr] } },
     avgApprovalTime: {
       $avg: {
         $subtract: [
@@ -167,7 +169,8 @@ const aggregatedData = await PurchaseOrder.aggregate(pipeline);
   const productSum = Array.isArray(order.products)
     ? order.products.reduce((s, p) => s + (Number(p.price) || 0), 0)
     : 0;
-  return sum + productSum;
+  // In naira at the order's kept rate; a non-naira order with no rate yet counts as 0
+  return sum + productSum * (orderNairaRate(order) ?? 0);
   }, 0);
    
     res.json({
@@ -257,15 +260,21 @@ exports.getPOUrgencyStats = async (req, res) => {
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
-// Computes total value of an order: sum of (price * quantity) across all products
+// Computes total value of an order in naira: sum of (price * quantity) across
+// all products, times the naira rate the order kept from the day it was made
 const totalValueExpr = {
-  $sum: {
-    $map: {
-      input: '$products',
-      as: 'p',
-      in: { $multiply: ['$$p.price', '$$p.quantity'] },
+  $multiply: [
+    {
+      $sum: {
+        $map: {
+          input: '$products',
+          as: 'p',
+          in: { $multiply: ['$$p.price', '$$p.quantity'] },
+        },
+      },
     },
-  },
+    nairaRateExpr,
+  ],
 };
 
 function buildDateMatch(startDate, endDate) {

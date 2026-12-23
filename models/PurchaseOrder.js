@@ -1,6 +1,7 @@
 const   { Schema, model } = require('mongoose');
 const timestamps = require('timestamp');
 const  User = require('./users_');
+const { CURRENCY_CODES, DEFAULT_CURRENCY } = require('../constants/currency.constants');
 
 const PurchaseOrderSchema = new Schema({
   orderNumber: { type: String, unique: true, default: () => `PO-${Date.now()}` },
@@ -23,11 +24,19 @@ const PurchaseOrderSchema = new Schema({
     Level: { type: Number, enum: [1, 2, 3, 4, 5, 6], required: false }
   }
   ],
-  products: [{name: { type: String }, 
+  products: [{name: { type: String },
   quantity:{ type:Number },
   price: { type: Number },
 
   }],
+  // Currency every product price is in (see constants/currency.constants.js).
+  // Orders saved before this field existed have none and are naira.
+  currency: { type: String, enum: CURRENCY_CODES, default: DEFAULT_CURRENCY },
+  // Naira per 1 unit of `currency`, copied from that day's rate when the order
+  // was created and then kept, so the order's naira value never changes with
+  // later rates. 1 for naira. Null only if no rate could be found at creation;
+  // the daily exchange-rate check fills it in (services/exchangeRate.service.js).
+  nairaRate: { type: Number, default: null, min: 0 },
   staff: {
     type: Schema.Types.ObjectId,
     ref: 'user',

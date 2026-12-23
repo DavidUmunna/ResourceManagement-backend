@@ -52,6 +52,18 @@ describe('makeFingerprint', () => {
     expect(fp(overrides)).not.toBe(fp());
   });
 
+  it('naira (or no currency) keeps the hash it had before currencies existed', () => {
+    expect(fp({ currency: 'NGN' })).toBe(fp());
+    expect(fp({ currency: undefined })).toBe(fp());
+    expect(fp({ currency: '' })).toBe(fp());
+  });
+
+  it('the same items in another currency → a different hash', () => {
+    expect(fp({ currency: 'USD' })).not.toBe(fp());
+    expect(fp({ currency: 'USD' })).not.toBe(fp({ currency: 'GBP' }));
+    expect(fp({ currency: 'usd' })).toBe(fp({ currency: 'USD' }));
+  });
+
   it('remarks and urgency do NOT change the hash', () => {
     expect(fp({ remarks: 'Fixed a typo in the remarks', urgency: 'VeryUrgent' })).toBe(fp());
   });

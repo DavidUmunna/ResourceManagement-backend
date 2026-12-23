@@ -20,6 +20,8 @@ const dedupe = require("./orderDedupe.service");
 const { discardUnusedAttachment } = require("./attachmentCleanup.service");
 const auditRepository = require("../repositories/audit.repository");
 const { computeApprovers } = require("./approverRouting.service");
+const { CURRENCY_CODES, DEFAULT_CURRENCY, isValidCurrency } = require("../constants/currency.constants");
+const { nairaRateFor } = require("./exchangeRate.service");
 
 const MAX_ORDER_NUMBER_RETRIES = 3;
 
@@ -58,11 +60,22 @@ function readRequest(req, { requireKey = false } = {}) {
     };
   }
 
+  // No currency means naira; anything else must be one we support
+  if (body.currency !== undefined && body.currency !== null && body.currency !== "" && !isValidCurrency(body.currency)) {
+    return {
+      error: result(400, {
+        code: "INVALID_CURRENCY",
+        error: `currency must be one of ${CURRENCY_CODES.join(", ")}`,
+      }),
+    };
+  }
+
   const fingerprint = dedupe.makeFingerprint({
     staff: staffId,
     supplier: body.supplier,
     Title: body.Title,
     products: body.products,
+    currency: body.currency,
   });
 
   return { body, staffId, key, fingerprint, confirm: body.confirmDuplicate === true };
@@ -336,6 +349,9 @@ async function createPurchaseOrder(req) {
     orderedBy: body.orderedBy,
     email: requester.email,
     products: body.products,
+    currency: body.currency || DEFAULT_CURRENCY,
+    // Today's rate, kept for good: later rates never change this order's naira value
+    nairaRate: await nairaRateFor(body.currency || DEFAULT_CURRENCY),
     urgency: body.urgency,
     filenames: body.filenames,
     remarks: body.remarks,
