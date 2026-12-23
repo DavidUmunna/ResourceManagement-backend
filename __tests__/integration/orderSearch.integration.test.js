@@ -259,6 +259,59 @@ describe('GET /api/orders/accounts?view=partial', () => {
   });
 });
 
+// ── Global admins: requests nobody has approved yet (?view=pending) ──────────
+
+describe('GET /api/orders/accounts?view=pending', () => {
+  const waitingOn = () => ({ PendingApprovals: [{ Reviewer: new mongoose.Types.ObjectId(), Level: 1 }] });
+
+  beforeAll(() => {
+    session('director', { _id: new mongoose.Types.ObjectId(), role: 'Director', email: 'd@test.com', Department: 'Administration' });
+  });
+
+  it('lists only requests still Pending with no approvals, newest first', async () => {
+    await makeOrder(jane, 'Fresh, older', waitingOn());
+    await makeOrder(john, 'Fresh, newer', waitingOn());
+    await makeOrder(jane, 'One approval so far', { Approvals: [{ status: 'Approved' }], ...waitingOn() });
+    await makeOrder(jane, 'Asked for more information', { status: 'More Information', ...waitingOn() });
+    await makeOrder(jane, 'Rejected straight away', { status: 'Rejected', Approvals: [{ status: 'Rejected' }] });
+    await makeOrder(jane, 'Fully approved', { ...TWO_APPROVALS, status: 'Approved' });
+
+    const res = await get('/api/orders/accounts', 'admin', { view: 'pending' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((o) => o.Title)).toEqual(['Fresh, newer', 'Fresh, older']);
+    expect(res.body.Pagination.total).toBe(2);
+  });
+
+  it('still applies the search box and pages', async () => {
+    await makeOrder(jane, 'Pending toner', waitingOn());
+    await makeOrder(jane, 'Pending gloves', waitingOn());
+    await makeOrder(jane, 'Pending toner refill', waitingOn());
+
+    expect(titles(await get('/api/orders/accounts', 'admin', { view: 'pending', search: 'gloves' }))).toEqual(['Pending gloves']);
+    const second = await get('/api/orders/accounts', 'admin', { view: 'pending', search: 'toner', limit: 1, page: 2 });
+    expect(second.body.Pagination.total).toBe(2);
+    expect(titles(second)).toEqual(['Pending toner']);
+  });
+
+  it('is for global admins only, not accounts staff or Directors', async () => {
+    await makeOrder(jane, 'Fresh', waitingOn());
+
+    expect((await get('/api/orders/accounts', 'admin', { view: 'pending' })).status).toBe(200);
+    for (const who of ['accounts', 'director', 'jane', 'wmmanager']) {
+      const res = await get('/api/orders/accounts', who, { view: 'pending' });
+      expect(res.status).toBe(403);
+      expect(res.body.message).toBe('Only global admins can view pending requests');
+    }
+  });
+
+  it('names both views when an unknown one is asked for', async () => {
+    const res = await get('/api/orders/accounts', 'admin', { view: 'everything' });
+    expect(res.status).toBe(400);
+    expect(res.body.message).toBe('view must be partial or pending');
+  });
+});
+
 // ── Status and date range run on the server too ──────────────────────────────
 
 const setCreatedAt = (order, y, m, d, h = 10) =>

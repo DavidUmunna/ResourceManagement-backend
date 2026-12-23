@@ -21,6 +21,13 @@ const InventoryLogsSchema= new Schema({
         ref:'InventoryItem',
         index:true,
     },
+    // How many of the item this log has taken out of inventory stock right
+    // now (0 once they are returned). Logs saved before stock was linked
+    // to logs don't have it, and never change stock.
+    stockTaken:{
+        type:Number,
+        min:0,
+    },
     purpose:{
         type:String
     },

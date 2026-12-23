@@ -19,4 +19,14 @@ function categoryFilterFor(user, department) {
   return category ? { category } : {};
 }
 
-module.exports = { ALL_CATEGORY_ROLES, DEPARTMENT_CATEGORY, categoryFilterFor };
+// Narrows a list filter to the category picked on the page. A department
+// limited to one category can't widen it this way: asking for another
+// category matches nothing.
+function narrowToCategory(filter, category) {
+  if (typeof category !== 'string' || !category || category === 'All') return filter;
+  if (filter.category && filter.category !== category) filter._id = null;
+  else filter.category = category;
+  return filter;
+}
+
+module.exports = { ALL_CATEGORY_ROLES, DEPARTMENT_CATEGORY, categoryFilterFor, narrowToCategory };

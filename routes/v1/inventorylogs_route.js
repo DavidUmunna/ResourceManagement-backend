@@ -2,7 +2,9 @@ const inventorylogs=require("../../models/inventory_logs");
 const inventory_logs = require('../../models/inventory_logs');
 const InventoryItem = require('../../models/inventory');
 const mongoose = require('mongoose');
-const { categoryFilterFor } = require('../../constants/inventory.constants');
+const { categoryFilterFor, narrowToCategory } = require('../../constants/inventory.constants');
+const { searchAcross } = require('../../Global_Functions/textSearch');
+const { StockError, stockHeldBy, planStockChange, takeStock, returnStock } = require('../../services/inventoryStock.service');
 const express=require("express")
 const {getPagination,getPagingData}=require("../../Global_Functions/pagination")
 const ExcelJS=require("exceljs")
@@ -25,23 +27,39 @@ router.get('/categories', auth, async (req, res) => {
     }
 });
 const LOG_STATUSES = ['pending', 'returned', 'completed'];
-const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const LOG_SEARCH_FIELDS = ['Staff_Name', 'inventory_item', 'purpose', 'category', 'status', 'Department'];
 
 // Adds the list page's search box, status and category filters to a log
 // query, so they cover every page of logs, not just the one on screen.
 function applyLogFilters(filter, { search, status, category } = {}) {
   if (typeof status === 'string' && LOG_STATUSES.includes(status)) filter.status = status;
-  if (typeof category === 'string' && category && category !== 'All') {
-    // A department limited to one category can't widen it with this filter.
-    if (filter.category && filter.category !== category) filter._id = null;
-    else filter.category = category;
-  }
-  if (typeof search === 'string' && search.trim()) {
-    const term = new RegExp(escapeRegex(search.trim().slice(0, 100)), 'i');
-    filter.$or = ['Staff_Name', 'inventory_item', 'purpose', 'category', 'status', 'Department']
-      .map((field) => ({ [field]: term }));
-  }
+  narrowToCategory(filter, category);
+  const matches = searchAcross(LOG_SEARCH_FIELDS, search);
+  if (matches) filter.$or = matches;
   return filter;
+}
+
+const QUANTITY_ERROR = 'Quantity must be a whole number of at least 1';
+
+// A log's quantity as a whole number of at least 1, or null when it isn't one.
+function parseQuantity(raw) {
+  const value = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+  return Number.isInteger(value) && value >= 1 ? value : null;
+}
+
+// Answers for the errors a log change can end in.
+function sendLogError(res, error, label) {
+  if (error instanceof StockError) {
+    return res.status(400).json({ success:false, message:error.message })
+  }
+  if (error.name === 'ValidationError') {
+    return res.status(400).json({ success:false, message:Object.values(error.errors).map(e => e.message).join(', ') })
+  }
+  if (error.name === 'DocumentNotFoundError') {
+    return res.status(409).json({ success:false, message:'Someone else changed or deleted this log at the same time. Reload and try again.' })
+  }
+  console.error(label, error)
+  return null
 }
 
 // Looks up the inventory item a log points to. Returns the item, or an
@@ -72,7 +90,10 @@ router.get('/items', auth, async (req, res) => {
 router.post('/create', auth, csrfProtection, async(req,res)=>{
   try{
 
-    const {Staff_Name, quantity, item: itemId, purpose,status,Department}=req.body
+    const {Staff_Name, quantity: rawQuantity, item: itemId, purpose,status,Department}=req.body
+
+    const quantity = parseQuantity(rawQuantity)
+    if (quantity === null) return res.status(400).json({ success:false, message:QUANTITY_ERROR })
 
     // The item, its name and its category all come from the inventory list,
     // not from what was typed.
@@ -85,20 +106,27 @@ router.post('/create', auth, csrfProtection, async(req,res)=>{
       item: item._id,
       inventory_item: item.name,
       purpose,
-      status,
+      // A log without a status is items going out.
+      status: status || 'pending',
       category: item.category,
-      Department
+      // A blank department ("Select Department") is not given, not invalid.
+      Department: Department || undefined
     })
-  
+    new_log.stockTaken = stockHeldBy(new_log)
 
-    await new_log.save()
+    // Check the log first, so a bad field leaves stock alone.
+    await new_log.validate()
+    if (new_log.stockTaken) await takeStock(item._id, new_log.stockTaken, req.user)
+    try {
+      await new_log.save()
+    } catch (saveError) {
+      if (new_log.stockTaken) await returnStock(item._id, new_log.stockTaken, req.user)
+      throw saveError
+    }
 
     res.status(200).json({success:true,message:"log created successfully",data:new_log})
   }catch(error){
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ success:false, message:Object.values(error.errors).map(e => e.message).join(', ') })
-    }
-    console.error(error)
+    if (sendLogError(res, error, 'error from inventory log create:')) return
     res.status(500).json({success:false,message:"log creation unsuccessfully"})
   }
 })
@@ -135,16 +163,23 @@ router.get("/",auth,async(req,res)=>{
 router.put("/:id",auth,csrfProtection,async(req,res)=>{
    try{
     const id=req.params.id
-    const {Staff_Name, quantity, item: itemId, purpose ,status,Department}=req.body
+    const {Staff_Name, quantity: rawQuantity, item: itemId, purpose ,status,Department}=req.body
 
     if (!mongoose.isValidObjectId(id)) return res.status(404).json({success:false, message:"log not found"})
     const inventory_log_item=await inventory_logs.findById(id)
     if (!inventory_log_item) return res.status(404).json({success:false, message:"log not found"})
 
+    // What the log holds out of stock before this change. Older logs
+    // (no stockTaken) were never linked to stock and don't move it.
+    const tracksStock = inventory_log_item.stockTaken != null
+    const before = { item: inventory_log_item.item, amount: inventory_log_item.stockTaken || 0 }
+
     if (Staff_Name){
       inventory_log_item.Staff_Name=Staff_Name
     }
-    if(quantity){
+    if (rawQuantity !== undefined && rawQuantity !== null && rawQuantity !== '') {
+      const quantity = parseQuantity(rawQuantity)
+      if (quantity === null) return res.status(400).json({ success:false, message:QUANTITY_ERROR })
       inventory_log_item.quantity=quantity
     }
     // Changing the item re-copies its name and category from the inventory
@@ -168,25 +203,48 @@ router.put("/:id",auth,csrfProtection,async(req,res)=>{
       inventory_log_item.Department=Department
     }
 
-    await inventory_log_item.save()
+    await inventory_log_item.validate()
+
+    // A change of quantity, item or status moves stock by the difference:
+    // returning items puts them back, more items or another item takes more.
+    let plan = { take: null, give: null }
+    if (tracksStock) {
+      inventory_log_item.stockTaken = stockHeldBy(inventory_log_item)
+      plan = planStockChange(before, { item: inventory_log_item.item, amount: inventory_log_item.stockTaken })
+    }
+
+    // Take first: if there isn't enough, nothing has changed yet.
+    if (plan.take) await takeStock(plan.take.item, plan.take.amount, req.user)
+    try {
+      // Saves only if nobody changed the log since it was read, so two
+      // edits at once can't both move its stock.
+      inventory_log_item.$where = { updatedAt: inventory_log_item.updatedAt ?? null }
+      await inventory_log_item.save()
+    } catch (saveError) {
+      if (plan.take) await returnStock(plan.take.item, plan.take.amount, req.user)
+      throw saveError
+    }
+    if (plan.give) await returnStock(plan.give.item, plan.give.amount, req.user)
+
     res.status(200).json({success:true, message:"update was successful", data:inventory_log_item})
 
    }catch(error){
-    if (error.name === 'ValidationError') {
-      return res.status(400).json({ success:false, message:Object.values(error.errors).map(e => e.message).join(', ') })
-    }
-      console.error("error originated from inventory route PUT",error)
+      if (sendLogError(res, error, 'error originated from inventory route PUT')) return
       res.status(500).json({success:false, message:"update was unsuccessful"})
    }
 })
 
 router.delete("/:id",auth,csrfProtection,async(req,res)=>{
     try{
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ success:false, message: "log not found" })
         const DeletedInventoryLog=await inventorylogs.findByIdAndDelete(req.params.id)
-        
+
         if (!DeletedInventoryLog) {
-              return res.status(404).json({ message: "Order not found" });
+              return res.status(404).json({ success:false, message: "log not found" });
             }
+        // Items a deleted log still held go back into stock.
+        const { item, stockTaken } = DeletedInventoryLog
+        if (item && stockTaken > 0) await returnStock(item, stockTaken, req.user)
         res.status(200).json({success:true,message:"delete was successful"})
     }catch(error){
         console.error("error from delete end:",error)

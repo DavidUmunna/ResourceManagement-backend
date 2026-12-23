@@ -317,33 +317,46 @@ router.get('/unresolvedorders',auth,RequestController.UnresolvedOrders)
 //                  have two approvals), or approved by only one person (a one-approver chain is
 //                  fully approved after a single approval, so the default list never shows it).
 //                  Accounts staff (and super admins) only.
+//   ?view=pending  orders still Pending that nobody has approved yet. Global admins only.
 const ACCOUNTS_VIEW_ROLES = ['Accountant', 'Financial_manager', ...SUPER_ADMIN_ROLES];
 const ACCOUNTS_VIEW_DEPTS = ['accounts_dep', 'Accounts'];
 const approvedDecisions = {
   $size: { $filter: { input: { $ifNull: ["$Approvals", []] }, as: "a", cond: { $eq: ["$$a.status", "Approved"] } } },
 };
+const ACCOUNTS_VIEWS = {
+  partial: {
+    allowed: (user) => ACCOUNTS_VIEW_ROLES.includes(user.role) || ACCOUNTS_VIEW_DEPTS.includes(user.Department),
+    refusal: "Only accounts staff can view partially approved requests",
+    query: {
+      $expr: { $gte: [approvedDecisions, 1] },
+      "Approvals.status": { $ne: "Rejected" },      // nobody has rejected it
+      $or: [
+        { "PendingApprovals.0": { $exists: true } }, // someone still has to approve
+        { $expr: { $lt: [approvedDecisions, 2] } },  // or only one approval: not in the default list
+      ],
+    },
+  },
+  pending: {
+    allowed: (user) => user.role === "global_admin",
+    refusal: "Only global admins can view pending requests",
+    query: { status: "Pending", $expr: { $eq: [approvedDecisions, 0] } },
+  },
+};
 
 router.get("/accounts", auth, orderListFilters, async (req, res) => {
   try {
     const { view } = req.query;
-    if (view !== undefined && view !== "partial") {
-      return res.status(400).json({ message: "view must be partial" });
+    if (view !== undefined && !Object.hasOwn(ACCOUNTS_VIEWS, view)) {
+      return res.status(400).json({ message: `view must be ${Object.keys(ACCOUNTS_VIEWS).join(" or ")}` });
     }
-    const partial = view === "partial";
-    if (partial && !ACCOUNTS_VIEW_ROLES.includes(req.user.role) && !ACCOUNTS_VIEW_DEPTS.includes(req.user.Department)) {
-      return res.status(403).json({ message: "Only accounts staff can view partially approved requests" });
+    if (view && !ACCOUNTS_VIEWS[view].allowed(req.user)) {
+      return res.status(403).json({ message: ACCOUNTS_VIEWS[view].refusal });
     }
 
     const { page, limit, skip } = getPagination(req);
-    const query = partial
-      ? {
-          $expr: { $gte: [approvedDecisions, 1] },
-          "Approvals.status": { $ne: "Rejected" },      // nobody has rejected it
-          $or: [
-            { "PendingApprovals.0": { $exists: true } }, // someone still has to approve
-            { $expr: { $lt: [approvedDecisions, 2] } },  // or only one approval: not in the default list
-          ],
-        }
+    // A copy: the date range below is added to it
+    const query = view
+      ? { ...ACCOUNTS_VIEWS[view].query }
       : { $expr: { $gte: [approvedDecisions, 2] } };
 
     

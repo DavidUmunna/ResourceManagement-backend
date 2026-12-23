@@ -5,7 +5,11 @@ const auth= require('../../middlewares/check-auth');
 const InventoryItem = require('../../models/inventory');
 const Activity=require("../../models/Activity");
 const { getPagination, getPagingData } = require('../../Global_Functions/pagination');
-const { categoryFilterFor } = require('../../constants/inventory.constants');
+const { categoryFilterFor, narrowToCategory } = require('../../constants/inventory.constants');
+const { searchAcross } = require('../../Global_Functions/textSearch');
+
+// What the Inventory Management search box looks in.
+const ITEM_SEARCH_FIELDS = ['name', 'sku', 'category'];
 
 
 function generateSKU(name) {
@@ -33,12 +37,11 @@ router.get('/:Department', auth, async (req, res) => {
         const {page,limit,skip}=getPagination(req);
         const {Department}=req.params
         const filter=categoryFilterFor(req.user, Department)
-       
+        // Search and category apply to every page, not just the one on screen.
+        narrowToCategory(filter, req.query.category)
+        const matches = searchAcross(ITEM_SEARCH_FIELDS, req.query.search)
+        if (matches) filter.$or = matches
 
-
-        
-      
-  
       const [total,items] = await Promise.all([
         InventoryItem.countDocuments(filter),
         InventoryItem.find(filter)
