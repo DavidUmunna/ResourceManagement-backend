@@ -1,0 +1,82 @@
+# ── Environment ──────────────────────────────────────────────────────────────
+.env
+.env.local
+.env.staging
+.env.production
+# .env.example is intentionally committed so new devs know what vars to set
+
+# ── Dependencies ──────────────────────────────────────────────────────────────
+node_modules/
+
+# ── Service account / secrets ─────────────────────────────────────────────────
+google-service-account.json
+google-service-account-gcs.json
+haldenerp-firebase-adminsdk.json
+
+# ── SSH / private keys ────────────────────────────────────────────────────────
+*.pem
+*.key
+*.pub
+*Key*
+*_rsa
+*_ed25519
+*_ecdsa
+
+# ── Uploads / temp files ──────────────────────────────────────────────────────
+uploads/
+tempUploads/
+.env
+*.wt
+WiredTiger*
+mongod.lock
+journal/
+diagnostic.data/
+
+# ── Logs ──────────────────────────────────────────────────────────────────────
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ── Local database data ───────────────────────────────────────────────────────
+data/
+dump/
+maintenanceScripts/
+
+# ── Excel / CSV data files ────────────────────────────────────────────────────
+
+*.csv
+
+# ── Build / deploy ────────────────────────────────────────────────────────────
+.vercel/
+dist/
+build/
+
+# ── Test coverage ─────────────────────────────────────────────────────────────
+coverage/
+.nyc_output/
+
+# ── Process manager ───────────────────────────────────────────────────────────
+ecosystem.config.js
+
+# ── macOS ─────────────────────────────────────────────────────────────────────
+.DS_Store
+**/.DS_Store
+
+# ── Editor / IDE ──────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+test.txt
+google-service-account-gcs.json
+.claude/
+*.pub
+
+
+DavidUmunnnaKey1
+# Redis snapshot (Redis saves it in this folder)
+dump.rdb
